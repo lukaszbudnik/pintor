@@ -1,367 +1,273 @@
 # Pintor Architecture Documentation
 
+> **Accuracy note:** This document describes Pintor **as currently implemented** (`1.1.0`, storage format version `1`), including known limitations and discrepancies under active remediation. Planned improvements and bug fixes are tracked in [ROADMAP.md](ROADMAP.md).
+
+---
+
 ## Overview
 
-Pintor is a high-performance, thread-safe Write Ahead Log (WAL) implementation designed for database systems requiring durability guarantees. This document describes the internal architecture, design decisions, and optimization strategies employed in Pintor version 1.1.0.
+Pintor is a file-based, fixed-page Write Ahead Log (WAL) library in Java 17 (`com.github.lukaszbudnik.wal`). Entries are buffered into fixed-size pages in memory, flushed sequentially to rotated segment files (`wal-0.log`, `wal-1.log`, ...), verified with CRC32 checksums, and replayed via Reactive Streams `Publisher<WALEntry>` queries over sequence numbers or timestamps.
 
-## Core Architecture
+---
 
-### Component Hierarchy
+## Component Overview
 
-```
-WriteAheadLog (Interface)
-    ├── FileBasedWAL (Implementation)
-    │   ├── WALPageHeader (Page metadata)
-    │   ├── WALEntry (Log entries)
-    │   ├── WALMetrics (Performance monitoring)
-    │   └── FileRotationCallback (Hooks)
-    └── WALException (Error handling)
-```
-
-### Storage Architecture
+All classes live in package `com.github.lukaszbudnik.wal`:
 
 ```
-WAL Directory
-├── wal-0.log (64MB max, configurable)
+WriteAheadLog (public interface, extends AutoCloseable)
+ └── FileBasedWAL (public implementation)
+      ├── WALPageHeader (package-private 45-byte page header + CRC32)
+      ├── WALEntry (public entry POJO + package-private deserializer)
+      ├── WALMetrics (public AtomicLong operational counters)
+      ├── FileRotationCallback (public @FunctionalInterface rotation hook)
+      ├── RangeQuery<T> (internal query helper; currently public — see ROADMAP §3.2)
+      └── WALException (public checked exception)
+```
+
+---
+
+## On-Disk Storage Format (Format Version 1)
+
+### Directory & Segment Layout
+
+```
+<walDirectory>/
+├── wal-0.log   (collection of fixed-size pages; rotated once size >= maxFileSize)
 ├── wal-1.log
 ├── wal-2.log
 └── ...
-
-Each WAL File:
-├── Page 1 (4KB-64KB, configurable)
-│   ├── Header (45 bytes)
-│   └── Data Section (entries)
-├── Page 2
-├── Page 3
-└── ...
 ```
 
-## Page Space Utilization Optimization (Version 1.1.0)
+- **Default `maxFileSize`**: `64MB` (`64 * 1024 * 1024` bytes, stored as `int`).
+- **Configurable `pageSizeKB`**: `4`, `8` (default), `16`, `32`, or `64` KB. Every page in a WAL directory uses the same page size; opening an existing directory with a mismatched page size throws `WALException`.
+- A segment file can exceed `maxFileSize` to finish a spanning entry — rotation is never intended to split a single logical entry across two files.
 
-### Problem Statement
+### Page Layout (`pageSize` bytes)
 
-In Pintor version 1.0.0, when writing entries larger than the remaining page space, the system would flush the current page (wasting free space) and start the spanning entry on a new page. This led to significant space waste, especially with mixed workloads containing both small and large entries.
+Every page consists of a fixed 45-byte big-endian header followed by a data section of `pageSize - 45` bytes (e.g., `4,051` bytes for 4KB pages, `8,147` bytes for 8KB pages):
 
-### Solution Architecture
+```
++---------------------------------------------------+
+|                WAL Page (pageSize)                |
++---------------------------------------------------+
+|  Page Header (45 bytes, big-endian)               |
+|    [0..3]   Magic Number       (4B)  0xDEADBEEF   |
+|    [4]      Format Version     (1B)  1            |
+|    [5..12]  First Sequence     (8B)  long         |
+|    [13..20] Last Sequence      (8B)  long         |
+|    [21..28] First Timestamp    (8B)  epoch millis |
+|    [29..36] Last Timestamp     (8B)  epoch millis |
+|    [37..38] Entry Count        (2B)  short        |
+|    [39]     Continuation Flags (1B)  bitmask      |
+|    [40]     Page Size KB       (1B)  4/8/16/32/64 |
+|    [41..44] Header CRC32       (4B)  CRC(0..40)   |
++---------------------------------------------------+
+|  Data Section (pageSize - 45 bytes)               |
+|    Sequential WAL entries OR spanning entry slice |
+|    Trailing zero-byte padding (0x00)              |
++---------------------------------------------------+
+```
 
-Pintor version 1.1.0 introduces an intelligent page space utilization optimization that eliminates unnecessary page flushes by utilizing available space for spanning entry first parts.
+Notes on `WALPageHeader.deserialize()`:
+- Validates exact 45-byte length, magic number `0xDEADBEEF`, and CRC32 over bytes `0..40`.
+- `version` is written as `1` (`STORAGE_FORMAT_VERSION`) and exposed via `getVersion()`, but is not yet validated on read ([ROADMAP.md §1.4](ROADMAP.md#14-crash-safe-recovery--exclusive-directory-locking-)).
 
-#### Before Optimization (Version 1.0.0)
+#### Continuation Flag Bits
+
+| Flag Constant | Value | Binary | Intended Meaning |
+|---|---|---|---|
+| `NO_CONTINUATION` | `0` | `000` | Page contains only complete entries |
+| `FIRST_PART` | `1` | `001` | Page contains the start of a spanning entry |
+| `MIDDLE_PART` | `2` | `010` | Page contains a middle slice of a spanning entry |
+| `LAST_PART` | `4` | `100` | Page contains the final slice of a spanning entry |
+| `FIRST_PART \| LAST_PART` | `5` | `101` | Combined flag bitmask (currently broken on read — see below) |
+
+### Entry Framing (Variable Length: `25 + dataLength` bytes)
+
+Entries are serialized big-endian by `FileBasedWAL.serializeEntry()` and deserialized by `WALEntry.deserialize()`:
+
+```
++---------------------------------------------------+
+|         WAL Entry (25 + dataLength bytes)         |
++---------------------------------------------------+
+|  [0]            Entry Type      (1B)  DATA = 1    |
+|  [1..8]         Sequence Number (8B)  long        |
+|  [9..16]        Timestamp       (8B)  epoch millis|
+|  [17..20]       Data Length     (4B)  int         |
+|  [21..21+len-1] Data Payload    (len) raw bytes   |
+|  [last 4B]      Entry CRC32     (4B)  CRC(0..end-4)|
++---------------------------------------------------+
+```
+
+Implementation notes:
+- `CHECKPOINT_ENTRY = 2` is declared as a constant in `FileBasedWAL`, but nothing currently writes it and `WALEntry.deserialize()` ignores `entryType` ([ROADMAP.md §3.2](ROADMAP.md#32-non-blocking-file-rotation-callbacks--checkpoint-entry-decision-)).
+- Both `WALEntry`'s constructor and `serializeEntry()` currently call `duplicate.rewind()`, so input `ByteBuffer`s are read from index `0` rather than the caller's `position()` ([ROADMAP.md §1.5](ROADMAP.md#15-fix-bytebuffer-slicing-empty-payloads-input-validation-and-batch-atomicity-)).
+- On deserialization, `dataLength == 0` maps to `null` (`dataLength > 0 ? ByteBuffer.wrap(entryData) : null`).
+- Timestamps are persisted as epoch milliseconds, whereas newly constructed in-memory `WALEntry` objects retain `Instant.now()` nanosecond precision until reloaded from disk ([ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)).
+
+---
+
+## Write Path & Page Flushing
+
+### Normal Entry Writes
+
+`FileBasedWAL.writeEntry()` serializes an entry once into a `byte[]` of length `25 + dataLength`, then chooses one of three branches:
 
 ```mermaid
-graph TD
-    A[New Large Entry] --> B{Fits in current page?}
-    B -->|No| C[Flush current page]
-    C --> D[Waste remaining space]
-    D --> E[Start new page]
-    E --> F[Write spanning entry]
-    
-    style D fill:#ffcccc
+flowchart TD
+    A["writeEntry(entry)"] --> B{"entrySize <= currentPage.remaining()?"}
+    B -->|Yes| C["Append to currentPageBuffer"]
+    C --> D{"remaining < 25 bytes?"}
+    D -->|Yes| E["flushCurrentPage() + initializeNewPage()"]
+    D -->|No| F["Stay buffered in memory"]
+    B -->|No| G{"entrySize <= pageDataSize?"}
+    G -->|Yes| H["Flush non-empty page, init new page,<br/>append entry"]
+    G -->|No| I["Spanning entry path:<br/>writeSpanningEntry()"]
 ```
 
-#### After Optimization (Version 1.1.0)
+### When Pages Flush to Disk
 
-```mermaid
-graph TD
-    A[New Large Entry] --> B{Fits in current page?}
-    B -->|No| C{Space >= 25 bytes?}
-    C -->|Yes| D[Write first part to current page]
-    C -->|No| E[Flush current page]
-    D --> F[Set FIRST_PART flag]
-    F --> G[Continue on new pages]
-    E --> H[Start new page]
-    H --> I[Write spanning entry]
-    
-    style D fill:#ccffcc
-    style F fill:#ccffcc
-```
+`flushCurrentPageWithFlags()` writes the header into bytes `0..44` of the `pageSize` backing array, writes the **entire** `pageSize` array to `currentFile`, and immediately calls `currentFile.getFD().sync()`.
 
-### Implementation Details
+Flushes are triggered when:
+1. Remaining space in `currentPageBuffer` drops below `ENTRY_HEADER_SIZE` (25 bytes).
+2. An entry fits in an empty page (`<= pageDataSize`) but not in the current page.
+3. Each page chunk of a spanning entry is written inside `writeSpanningEntry()`.
+4. `sync()` is called explicitly.
+5. Any `readFrom()` or `readRange()` subscription starts (calls `sync()` before reading).
+6. `close()` is called.
 
-#### Entry Writing Logic
+Because `createAndAppend()` and `createAndAppendBatch()` do not call `sync()` unless a page happens to fill, writes are **buffered in memory** until one of the triggers above fires.
 
-The optimized `writeEntry()` method implements a three-tier decision tree:
+### Spanning Entries (Actual Current Behavior & Known Bugs)
 
-1. **Entry fits in current page**: Write directly (no change from v1)
-2. **Entry fits in single page but not current**: Flush and write to new page (no change from v1)
-3. **Entry needs spanning**: **NEW** - Check if current page can accommodate first part
+When `entrySize > pageDataSize`, `writeSpanningEntry()` slices the single serialized `byte[]` (`25 + dataLength` bytes) across multiple consecutive pages:
+- Continuation pages (`MIDDLE_PART`, `LAST_PART`) carry **raw continuation slices** of the single serialized entry byte array — they do **not** add another 25-byte entry header per page.
+- `entryCount` is set to `1` on the `FIRST_PART` page and `0` on `MIDDLE_PART` and `LAST_PART` pages.
 
-```java
-if (currentPageBuffer.remaining() >= ENTRY_HEADER_SIZE) {
-    // Optimization: Use current page for first part
-    writeSpanningEntry(entry, serializedEntry);
-} else {
-    // Insufficient space, flush first
-    flushCurrentPage();
-    initializeNewPage();
-    writeSpanningEntry(entry, serializedEntry);
-}
-```
+**Known discrepancies / active bugs in `1.1.0` (tracked in [ROADMAP.md §1.1](ROADMAP.md#11-fix-spanning-entry-buffer-lifecycle-combined-flags-and-mixed-pages-)):**
+1. **Mixed complete + spanning pages are bypassed:** Although `writeEntry()` checks `currentPageBuffer.remaining() >= ENTRY_HEADER_SIZE`, `writeSpanningEntry()` immediately checks `pageHasCompleteEntries` and flushes any page with complete entries (`NO_CONTINUATION`) before starting `FIRST_PART`.
+2. **Stale buffer after `LAST_PART`:** At the end of `writeSpanningEntry()`, `flushCurrentPageWithFlags(LAST_PART)` writes the final page to disk, but `initializeNewPage()` is only called `if (bytesWritten < totalBytes)` — which is `false` on the last chunk. Unless file rotation happens to trigger right then (which calls `openCurrentFile()` -> `initializeNewPage()`), `currentPageBuffer` retains the already-flushed `LAST_PART` bytes and `currentPageContinuationFlags == LAST_PART`:
+   - Small entries written next get appended to that dirty buffer and flushed as a second `LAST_PART` page, which `emitEntriesFromFile()` silently ignores.
+   - Another spanning entry written next produces a duplicate page with `FIRST_PART | LAST_PART` (5) that corrupts reads (documented in `ContinuationFlagTest`).
+3. **Reader flag order:** `emitEntriesFromFile()` checks `header.isFirstPart()` *before* `header.isLastPart()`, resetting `spanningEntryData` before completing the previous spanning entry on any combined-flag page.
+4. **Rotation on combined flags:** `flushCurrentPageWithFlags()` permits file rotation when `combinedFlags == (FIRST_PART | LAST_PART)`, which can split the newly started spanning entry across two files.
 
-#### Spanning Entry Handling
-
-The optimized `writeSpanningEntry()` method handles non-empty pages correctly:
-
-**Key Improvements:**
-- Preserves existing page metadata (first sequence, timestamps, entry count)
-- Correctly combines continuation flags using bitwise OR operations
-- Handles mixed pages with complete entries and spanning parts
-
-**Flag Combination Logic:**
-```java
-// Combine flags with existing page flags using bitwise OR
-byte combinedFlags = (byte) (currentPageContinuationFlags | continuationFlags);
-```
-
-### Continuation Flag Architecture
-
-#### Flag Values and Combinations
-
-| Flag | Value | Description | Binary |
-|------|-------|-------------|--------|
-| NO_CONTINUATION | 0 | Page contains only complete entries | 000 |
-| FIRST_PART | 1 | Page contains first part of spanning entry | 001 |
-| MIDDLE_PART | 2 | Page contains middle part of spanning entry | 010 |
-| LAST_PART | 4 | Page contains last part of spanning entry | 100 |
-| FIRST_PART \| LAST_PART | 5 | Page contains both last and first parts | 101 |
-
-#### Flag Combination Scenarios
-
-**Scenario 1: Simple Spanning Entry**
-```
-Page 1: [Complete entries] + [Entry A first part] → flags = FIRST_PART (1)
-Page 2: [Entry A middle part] → flags = MIDDLE_PART (2)
-Page 3: [Entry A last part] + [Complete entries] → flags = LAST_PART (4)
-```
-
-**Scenario 2: Combined Flags (Optimization)**
-```
-Page 1: [Complete entries] + [Entry A first part] → flags = FIRST_PART (1)
-Page 2: [Entry A last part] + [Entry B first part] → flags = LAST_PART | FIRST_PART (5)
-Page 3: [Entry B last part] + [Complete entries] → flags = LAST_PART (4)
-```
-
-### Backward Compatibility Architecture
-
-#### Design Principles
-
-1. **No Storage Format Changes**: Version remains 1, no migration required
-2. **Flag Compatibility**: Uses existing flag values in new combinations
-3. **Bitwise Operations**: Existing `isFirstPart()` and `isLastPart()` methods work with combined flags
-
-#### Compatibility Matrix
-
-| v1 File Content | v2 Read Result | Status |
-|----------------|----------------|---------|
-| Complete entries only | ✅ Correct | Compatible |
-| Simple spanning entries | ✅ Correct | Compatible |
-| Mixed spanning entries | ✅ Correct | Compatible |
-
-#### Read Logic Compatibility
-
-```java
-// Existing methods work with combined flags
-public boolean isFirstPart() {
-    return (continuationFlags & FIRST_PART) != 0;  // Works with flags = 5
-}
-
-public boolean isLastPart() {
-    return (continuationFlags & LAST_PART) != 0;   // Works with flags = 5
-}
-```
-
-## Performance Impact Analysis
-
-### Space Utilization Improvement
-
-**Before Optimization (Version 1.0.0):**
-- Wasted space per spanning entry: Up to (page_size - header_size - 25) bytes
-- Worst case: 8KB page = 8,147 bytes wasted per spanning entry
-
-**After Optimization (Version 1.1.0):**
-- Wasted space per spanning entry: 0 bytes (optimal utilization)
-- Space savings: Up to 99.7% reduction in wasted space
-
-### I/O Efficiency Gains
-
-**Reduced Page Flushes:**
-- v1: Flush page + write spanning entry = N+1 page writes
-- v2: Optimal page utilization = N page writes
-- Improvement: Reduces unnecessary I/O operations
-
-**Disk Space Efficiency:**
-- Better page packing reduces total file size
-- Fewer files needed for same amount of data
-- Improved cache locality during reads
-
-### Performance Benchmarks
-
-| Metric | Version 1.0.0 (Before) | Version 1.1.0 (After) | Improvement |
-|--------|-------------|------------|-------------|
-| Space Utilization | 85-90% | 98-99% | +10-15% |
-| Page Flushes | High | Optimal | -20-30% |
-| I/O Operations | Baseline | Reduced | -15-25% |
-
-## Thread Safety Architecture
-
-### Locking Strategy
-
-Pintor uses a **ReadWriteLock** for thread safety:
-
-```java
-private final ReadWriteLock lock = new ReentrantReadWriteLock();
-
-// Write operations (exclusive)
-lock.writeLock().lock();
-try {
-    writeEntry(entry);
-} finally {
-    lock.writeLock().unlock();
-}
-
-// Read operations (shared)
-lock.readLock().lock();
-try {
-    return readEntries();
-} finally {
-    lock.readLock().unlock();
-}
-```
-
-### Concurrency Guarantees
-
-- **Write Operations**: Fully serialized, atomic entry creation
-- **Read Operations**: Concurrent reads allowed, consistent snapshots
-- **Recovery**: Thread-safe initialization and metadata recovery
-- **Metrics**: Atomic counters for thread-safe statistics
-
-## Recovery Architecture
-
-### O(1) Recovery Process
-
-Pintor achieves constant-time recovery regardless of file size:
-
-1. **Seek to last page**: Direct jump to final page boundary
-2. **Read page header**: Extract metadata from 45-byte header
-3. **Restore state**: Set sequence numbers and entry counts
-4. **Validate integrity**: CRC32 verification of header and data
-
-### Recovery Guarantees
-
-- **Crash Consistency**: All flushed pages are recoverable
-- **Sequence Continuity**: Automatic sequence number restoration
-- **Timestamp Accuracy**: Precise timestamp range recovery
-- **Flag Integrity**: Continuation flags preserved across restarts
+---
 
 ## File Rotation Architecture
 
-### Rotation Triggers
-
-File rotation occurs when:
-1. File size exceeds `maxFileSize` (default: 64MB)
-2. Only after complete entries or spanning entry completion
-3. Never in middle of spanning entries (maintains atomicity)
-
-### Rotation Process
+After each page flush in `flushCurrentPageWithFlags()`, if `combinedFlags` is `NO_CONTINUATION`, `LAST_PART`, or `FIRST_PART | LAST_PART` and `currentFile.length() >= maxFileSize`, `rotateFile()` runs:
 
 ```mermaid
 sequenceDiagram
+    participant W as Writer Thread (holds writeLock)
     participant WAL as FileBasedWAL
-    participant CB as FileRotationCallback
     participant FS as FileSystem
-    
-    WAL->>WAL: Check file size after page flush
-    WAL->>WAL: Extract file metadata
-    WAL->>CB: Trigger callback with metadata
-    CB->>FS: Archive/backup file
-    WAL->>FS: Create new WAL file
-    WAL->>WAL: Update file index
+    participant CB as FileRotationCallback
+
+    W->>WAL: flushCurrentPageWithFlags()
+    WAL->>FS: write(page) + fd.sync()
+    WAL->>WAL: currentFile.length() >= maxFileSize?
+    WAL->>FS: read first & last page headers (if callback != null)
+    WAL->>FS: close current wal-N.log
+    WAL->>CB: onFileRotated(firstSeq, firstTs, lastSeq, lastTs, path)
+    Note right of CB: Runs synchronously under writeLock!
+    WAL->>FS: open wal-(N+1).log + initializeNewPage()
 ```
 
-### Callback Integration
+- Callback exceptions are caught and logged at `WARN` level so rotation continues.
+- **Important limitation:** `onFileRotated(...)` is currently invoked **synchronously while holding `lock.writeLock()`**, so any slow I/O inside the callback blocks all writers ([ROADMAP.md §3.2](ROADMAP.md#32-non-blocking-file-rotation-callbacks--checkpoint-entry-decision-)).
 
-```java
-FileRotationCallback callback = (firstSeq, firstTimestamp, lastSeq, lastTimestamp, filePath) -> {
-    // Custom archival logic
-    archiveToS3(filePath);
-    logRotationEvent(firstSeq, lastSeq);
-};
-```
+---
 
-## Query Optimization Architecture
+## Read Path & Query Architecture
 
-### Two-Level Binary Search
+`readFrom(...)` and `readRange(...)` build a `RangeQuery<Long>` or `RangeQuery<Instant>` and return a `Flux<WALEntry>` created via `Flux.create(..., FluxSink.OverflowStrategy.BUFFER)`.
 
-Pintor implements logarithmic-time range queries using a two-level binary search:
+When subscribed:
+1. **Pre-read sync:** Calls `sync()` to flush any buffered page to disk (even if the query targets older files).
+2. **Level 1 — File-level binary search (`findOverlappingFiles`):**
+   - Copies `walFiles.values()` (filtering to existing files) and runs two binary searches (`findFirstOverlappingFile` and `findLastOverlappingFile`) using each probed file's first and last 45-byte page headers.
+   - Complexity: `O(log(files))`.
+   - Current caveats ([ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)): each binary-search step opens the candidate `RandomAccessFile` up to twice (`fileOverlapsRange()` and `getFileRange()`), and `metrics.filesScanned` is incremented by a formula (`ceil(2 * log2(totalFiles))`) rather than the actual probe count.
+3. **Level 2 — Page iteration within overlapping files (`emitEntriesFromFile`):**
+   - **Currently linear `O(pages)`:** loops `offset = 0; offset + 45 <= fileSize; offset += pageSize`, reading and validating every 45-byte page header in the file.
+   - For non-spanning pages, checks `query.headerOverlapsRange(header)` before reading the data section (`emitEntriesFromPage`), stopping at padding (`entryType == 0`) or end of page.
+   - For spanning pages, accumulates page data sections into a `ByteArrayOutputStream` from `FIRST_PART` through `LAST_PART`, then deserializes and validates CRC32 once complete.
+   - Page-level binary search is **not yet implemented** ([ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)).
+4. **Streaming & backpressure:**
+   - Entries are emitted synchronously in a tight loop inside `Flux.create(..., BUFFER)`. Downstream `request(n)` backpressure does not throttle disk I/O; excess entries are buffered in heap memory ([ROADMAP.md §2.2](ROADMAP.md#22-honor-reactive-streams-backpressure-in-readrange--readfrom-)).
 
-#### Level 1: File-Level Search
-```java
-// O(log(files)) - Binary search across WAL files
-List<Path> candidateFiles = binarySearchFiles(queryRange);
-```
+### Query Complexity (Actual vs Planned)
 
-#### Level 2: Page-Level Search
-```java
-// O(log(pages)) - Binary search within each file
-for (Path file : candidateFiles) {
-    List<PageOffset> candidatePages = binarySearchPages(file, queryRange);
-}
-```
+| Stage | Current Implementation (`1.1.0`) | Planned ([ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)) |
+|---|---|---|
+| Finding overlapping WAL files | `O(log(files))` binary search | `O(log(files))` single-probe / cached |
+| Scanning page headers per file | `O(pages)` linear scan | `O(log(pages))` binary search |
+| Reading matching page data | `O(matching_pages)` | `O(matching_pages)` |
 
-### Search Complexity Analysis
+---
 
-| Operation | v1 Complexity | v2 Complexity | Improvement |
-|-----------|---------------|---------------|-------------|
-| File scanning | O(files) | O(log files) | Logarithmic |
-| Page scanning | O(pages) | O(log pages) | Logarithmic |
-| Overall query | O(files × pages) | O(log files + log pages) | Exponential |
+## Recovery Architecture
 
-## Monitoring and Observability
+On construction, `FileBasedWAL.initialize()`:
+1. Discovers `wal-*.log` files in `walDirectory`, extracts each integer index, inserts into `TreeMap<Integer, Path> walFiles`, and tracks `currentFileIndex = max(index)`.
+2. Calls `recoverFromLastFile()` on `walFiles.get(currentFileIndex)`:
+   - If no files exist, starts with `currentSequenceNumber = -1`.
+   - If the newest file has `fileSize == 0`, sets `currentSequenceNumber = -1` (known bug if a crash occurs right after rotation created a new empty file — [ROADMAP.md §1.4](ROADMAP.md#14-crash-safe-recovery--exclusive-directory-locking-)).
+   - If `fileSize >= pageSize && fileSize % pageSize == 0`, seeks directly to `fileSize - pageSize` (`O(1)`), deserializes the 45-byte `WALPageHeader` (validating magic number and header CRC32), verifies `header.getPageSizeKB() == pageSizeKB`, and restores `currentSequenceNumber = header.getLastSequence()`.
+   - If the file is not page-aligned (e.g., partial/torn page write during a crash), throws `WALException("WAL file error: File is not page-aligned.")` ([ROADMAP.md §1.4](ROADMAP.md#14-crash-safe-recovery--exclusive-directory-locking-)).
+3. Opens `wal-{currentFileIndex}.log` in `"rw"` mode, seeks to end of file, and initializes an empty in-memory page buffer.
 
-### WALMetrics Architecture
+---
 
-```java
-public class WALMetrics {
-    // Write metrics
-    private final AtomicLong entriesWritten = new AtomicLong();
-    private final AtomicLong bytesWritten = new AtomicLong();
-    private final AtomicLong pagesWritten = new AtomicLong();
-    
-    // Read metrics  
-    private final AtomicLong entriesRead = new AtomicLong();
-    private final AtomicLong pagesRead = new AtomicLong();
-    
-    // Efficiency metrics
-    private final AtomicLong filesScanned = new AtomicLong();
-    private final AtomicLong rangeQueries = new AtomicLong();
-}
-```
+## Truncation Architecture
 
-### Observability Features
+`truncate(long upToSequenceNumber)` operates at **whole-file granularity** under `lock.writeLock()`:
+- Iterates `walFiles`, calls `findMaxSequenceInFile(filePath)`, and deletes files where `maxSeqInFile != -1 && maxSeqInFile < upToSequenceNumber`, removing them from `walFiles`.
+- **Current limitations ([ROADMAP.md §1.3](ROADMAP.md#13-fix-truncate-to-use-o1-page-headers-and-protect-the-active-wal-file-)):**
+  - `findMaxSequenceInFile()` scans the file byte-by-byte looking for `DATA_ENTRY == 1` instead of reading the last 45-byte page header in `O(1)`.
+  - `truncate()` does not protect the active `currentFileIndex` or update `size()` / `isEmpty()`.
 
-- **Real-time Metrics**: Atomic counters for concurrent access
-- **Performance Tracking**: I/O efficiency and query performance
-- **Space Utilization**: Page packing and waste reduction metrics
-- **Error Monitoring**: Exception tracking and recovery statistics
+---
 
-## Future Architecture Considerations
+## Concurrency & Thread Safety
 
-### Planned Enhancements
+`FileBasedWAL` holds a `ReentrantReadWriteLock`:
 
-1. **Compression Integration**: Page-level compression for better space efficiency
-2. **Adaptive Page Sizes**: Dynamic page sizing based on workload patterns
-3. **Distributed WAL**: Multi-node WAL replication and consensus
-4. **Advanced Indexing**: Bloom filters and skip lists for faster queries
+- **Guarded by `lock.writeLock()`:** `createAndAppend()`, `createAndAppendBatch()`, `sync()`, `truncate()`, `close()`.
+- **Currently unguarded (known gaps tracked in [ROADMAP.md §1.2](ROADMAP.md#12-fix-read-concurrency-visibility-size-and-post-close-safety-)):**
+  - `readRange()` and `findOverlappingFiles()` do **not** acquire `lock.readLock()` while reading the non-thread-safe `TreeMap walFiles` or opening files, which can race with `rotateFile()` and `truncate()`.
+  - `currentSequenceNumber` is a plain non-`volatile` `long` read without locking in `getCurrentSequenceNumber()`, `getNextSequenceNumber()`, `size()`, and `isEmpty()`.
+  - No closed-state check guards calls after `close()`.
+  - No OS file lock prevents two JVM processes/instances from opening the same directory simultaneously ([ROADMAP.md §1.4](ROADMAP.md#14-crash-safe-recovery--exclusive-directory-locking-)).
 
-### Scalability Roadmap
+---
 
-- **Horizontal Scaling**: Sharded WAL across multiple nodes
-- **Cloud Integration**: Native cloud storage backend support
-- **Stream Processing**: Real-time WAL streaming for analytics
-- **Advanced Recovery**: Point-in-time recovery with microsecond precision
+## Observability (`WALMetrics`)
 
-## Conclusion
+`WALMetrics` holds 9 cumulative, thread-safe `AtomicLong` counters:
 
-Pintor version 1.1.0's architecture represents a significant advancement in WAL technology, combining optimal space utilization, backward compatibility, and high performance. The page space optimization alone delivers substantial improvements in storage efficiency and I/O performance while maintaining the reliability and consistency guarantees expected from a production-grade WAL system.
+| Category | Counters |
+|---|---|
+| Write | `entriesWritten`, `bytesWritten`, `pagesWritten`, `filesCreated` |
+| Read | `entriesRead`, `pagesRead`, `rangeQueries` |
+| Scan | `filesScanned` *(currently formula-estimated in binary search)*, `pagesScanned` *(actual headers scanned)* |
 
-The modular architecture ensures extensibility for future enhancements while the comprehensive observability features enable effective monitoring and troubleshooting in production environments.
+Counters accumulate over the lifetime of a `FileBasedWAL` instance and are not reset on reopen.
+
+---
+
+## Backward Compatibility
+
+- Both Pintor `1.0.0` and `1.1.0` write **storage format version `1`** (`WALPageHeader.STORAGE_FORMAT_VERSION = 1`).
+- Compatibility fixtures generated by `1.0.0` live under `src/test/resources/v1-wal-files/` (`small-entries`, `large-entries`, `spanning-entries`, `mixed-workload`, `multiple-files`) and are verified by `BackwardCompatibilityTest`.
+- Note: the `spanning-entries` and `mixed-workload` fixtures exhibit missing trailing small entries written after spanning entries (the same stale-`LAST_PART`-buffer issue tracked in [ROADMAP.md §1.1](ROADMAP.md#11-fix-spanning-entry-buffer-lifecycle-combined-flags-and-mixed-pages-)).
+
+---
+
+## Benchmarks & Future Roadmap
+
+Ad-hoc timing tests exist in `WALPerformanceTest` (`./gradlew performanceTest`, excluded from `./gradlew test`). Reproducible JMH benchmarks (`PERFORMANCE.md`) and all planned correctness, performance, API, and packaging improvements are maintained in [ROADMAP.md](ROADMAP.md).

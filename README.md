@@ -1,487 +1,323 @@
-# Pintor - Write Ahead Log Implementation
+# Pintor [![Java CI with Gradle](https://github.com/lukaszbudnik/pintor/actions/workflows/gradle.yml/badge.svg)](https://github.com/lukaszbudnik/pintor/actions/workflows/gradle.yml) ![License](https://img.shields.io/badge/license-Apache%202.0-blue)
 
-Pintor is a robust, thread-safe Java implementation of a Write Ahead Log (WAL) system for ensuring data durability and consistency in databases. The name "pintor" means "painter" in Spanish - a playful nod to "painting" walls (WALs) with persistent data.
+**A lightweight, page-based Write Ahead Log (WAL) in pure Java.**
 
-> 📖 **For detailed architecture documentation, design decisions, and optimization strategies, see [ARCHITECTURE.md](ARCHITECTURE.md)**
+Pintor ("painter" in Spanish — a playful nod to painting WALs) is an embedded Java 17+ Write Ahead Log library built on a fixed-size paged binary format with CRC32 checksums, sequence and timestamp range queries, automatic segment rotation with hooks, and O(1) sequence recovery.
 
-## Key Features
+```mermaid
+flowchart LR
+    W["Writers<br/>createAndAppend / Batch"] --> B["In-Memory Page Buffer<br/>(4KB–64KB, default 8KB)"]
+    B -->|"page full / sync / read / close"| S["WAL Segments<br/>wal-0.log, wal-1.log, ..."]
+    S -->|"file >= maxFileSize"| CB["FileRotationCallback<br/>(archive / backup)"]
+    S -->|"readFrom / readRange"| R["Publisher&lt;WALEntry&gt;<br/>(sequence or timestamp)"]
+```
 
-- 🔒 **Thread-safe operations**: Atomic entry creation and batching, eliminating race conditions.
-- 📁 **File-based persistence**: Automatic rotation, binary serialization with CRC32 for integrity.
-- 🔄 **Recovery capabilities**: Point-in-time recovery by sequence or timestamp; persists across restarts.
-- ⚡ **Performance optimizations**: Batch APIs, configurable sync, efficient seeking and truncation.
-- 🚀 **Binary search optimization**: Two-level logarithmic range queries: O(log(files) + log(pages)) vs O(files × pages)).
-- 🧩 **Flexible design**: Generic record types, clean encapsulation.
-- 🔗 **File rotation hooks**: Configurable callbacks for archival, backup, and disaster recovery integration.
-- 🤖 **AI-assisted development**: Generated codebase for production readiness.
+> 📖 For the exact on-disk binary format, write/read/recovery internals, and known architectural trade-offs, see [ARCHITECTURE.md](ARCHITECTURE.md).
+> 🗺️ For planned fixes, features, and open PR ideas, see [ROADMAP.md](ROADMAP.md).
+
+---
+
+## Why Pintor?
+
+Most embedded Java storage projects either pull in large native/off-heap stacks or force you to hand-roll a custom append-only file. Pintor aims to be a small, readable, Apache 2.0 Java library with minimal dependencies (only SLF4J and Project Reactor) that you can inspect in an afternoon and embed directly in Java 17+ applications.
+
+- **📄 Fixed-size paged binary format**: configurable 4KB, 8KB (default), 16KB, 32KB, or 64KB pages with 45-byte page headers and CRC32 integrity checks on both headers and entries.
+- **🧩 Payload-agnostic**: stores arbitrary `ByteBuffer` payloads (JSON, Protobuf, custom binary framing) with monotonic sequence numbers and millisecond timestamps.
+- **📦 Multi-page spanning entries**: entries larger than a single page are transparently split across consecutive pages inside the same WAL segment.
+- **🔄 O(1) reopen recovery**: recovers the last sequence number by reading the final 45-byte page header of the newest segment.
+- **🔍 Sequence & timestamp queries**: read from a sequence/timestamp or query inclusive ranges via Reactive Streams `Publisher<WALEntry>`, using binary search to narrow down overlapping WAL files.
+- **🔗 File rotation hooks**: register a `FileRotationCallback` to react when a segment rotates (for archival, backup, or metrics).
+- **📊 Built-in metrics**: `WALMetrics` exposes atomic read, write, and scan counters.
+- **🆓 Apache 2.0**: permissive open-source license.
+
+### How it compares
+
+| | Pintor | Chronicle Queue | MapDB | Apache BookKeeper | RocksDB WAL |
+|---|---|---|---|---|---|
+| Runtime / setup | Pure Java 17+ library | Pure Java (off-heap / Unsafe) | Pure Java library | Distributed cluster | JNI / C++ native lib |
+| Primary focus | Simple embedded WAL | Ultra-low-latency IPC queue | Embedded DB / collections | Replicated log service | Full LSM-tree KV store |
+| Point-in-time range queries | ✅ Sequence & timestamp | ⚠️ Sequential tailer | ❌ (KV-focused) | ⚠️ Entry-id based | ❌ (internal recovery) |
+| Configurable sync / group commit | 🗺️ [roadmap](ROADMAP.md#31-configurable-sync-policies--builder--config-api-) | ✅ | ✅ | ✅ | ✅ |
+| Crash-safe torn-page recovery | 🗺️ [roadmap](ROADMAP.md#14-crash-safe-recovery--exclusive-directory-locking-) | ✅ | ✅ | ✅ | ✅ |
+| License | Apache 2.0 | Apache 2.0 + commercial | Apache 2.0 | Apache 2.0 | Apache 2.0 / GPLv2 |
+
+Pintor started as a fun, exploratory Java WAL implementation and is **actively evolving** — see [Current Status & Known Limitations](#current-status--known-limitations) and [ROADMAP.md](ROADMAP.md) before using it in critical production systems.
+
+---
 
 ## Getting Started
 
 ### Prerequisites
 
 - Java 17+
-- Gradle for building and testing
+- Gradle (wrapper included)
 
-### Setup
-
-Clone the repository:
+### Build from source
 
 ```bash
 git clone https://github.com/lukaszbudnik/pintor.git
 cd pintor
-```
-
-Build and test:
-
-```bash
 ./gradlew build
 ```
 
+Run the separate performance tests with:
+
+```bash
+./gradlew performanceTest
+```
+
+### Using as a dependency (GitHub Packages)
+
+Pintor releases are currently published to GitHub Packages (Maven Central publishing is tracked in [ROADMAP.md](ROADMAP.md#42-maven-central-publishing--artifact-completeness-)).
+
+```kotlin
+// build.gradle.kts
+repositories {
+    mavenCentral()
+    maven {
+        url = uri("https://maven.pkg.github.com/lukaszbudnik/pintor")
+        credentials {
+            username = project.findProperty("gpr.user") as String? ?: System.getenv("USERNAME")
+            password = project.findProperty("gpr.key") as String? ?: System.getenv("TOKEN")
+        }
+    }
+}
+
+dependencies {
+    implementation("com.github.lukaszbudnik:pintor:1.1.0")
+}
+```
+
+---
+
 ## Usage
 
-### Basic Entry Creation
+### Basic append & sync
+
+`createAndAppend` buffers entries in the current in-memory page. Call `sync()` (or close the WAL) to flush and `fsync` a partially filled page to disk:
 
 ```java
+import com.github.lukaszbudnik.wal.FileBasedWAL;
+import com.github.lukaszbudnik.wal.WALEntry;
+import com.github.lukaszbudnik.wal.WriteAheadLog;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Paths;
+
 try (WriteAheadLog wal = new FileBasedWAL(Paths.get("/path/to/wal"))) {
-    ByteBuffer data = ByteBuffer.wrap("INSERT|txn_1001|users|1|{\"name\":\"John\"}".getBytes());
-    WALEntry entry = wal.createAndAppend(data);
+  ByteBuffer data =
+      ByteBuffer.wrap(
+          "INSERT|txn_1001|users|1|{\"name\":\"John\"}".getBytes(StandardCharsets.UTF_8));
+  WALEntry entry = wal.createAndAppend(data);
+  wal.sync(); // Flush and fsync the current page buffer to disk
 }
 ```
 
-### Large Entry Handling
-
-Pintor seamlessly handles entries of any size, automatically spanning them across multiple pages when needed:
+### Batch append
 
 ```java
+import java.util.List;
+
 try (WriteAheadLog wal = new FileBasedWAL(Paths.get("/path/to/wal"))) {
-    // Large entry that will span multiple pages
-    String largeData = "x".repeat(10000); // 10KB entry
-    ByteBuffer data = ByteBuffer.wrap(largeData.getBytes());
-    WALEntry entry = wal.createAndAppend(data); // Automatically handles spanning
+  List<ByteBuffer> batch =
+      List.of(
+          ByteBuffer.wrap("BEGIN|txn_2001|".getBytes(StandardCharsets.UTF_8)),
+          ByteBuffer.wrap(
+              "INSERT|txn_2001|products|1|{\"name\":\"Laptop\"}".getBytes(StandardCharsets.UTF_8)),
+          ByteBuffer.wrap("COMMIT|txn_2001|".getBytes(StandardCharsets.UTF_8)));
+  List<WALEntry> entries = wal.createAndAppendBatch(batch);
+  wal.sync();
 }
 ```
 
-### Batch Operations
+### Large entries (page spanning)
+
+Entries larger than a single page (`pageSize - 45` bytes) are automatically split across consecutive pages within the same WAL segment:
 
 ```java
 try (WriteAheadLog wal = new FileBasedWAL(Paths.get("/path/to/wal"))) {
-    List<ByteBuffer> batch = Arrays.asList(
-        ByteBuffer.wrap("BEGIN|txn_2001|".getBytes()),
-        ByteBuffer.wrap("INSERT|txn_2001|products|1|{\"name\":\"Laptop\"}".getBytes()),
-        ByteBuffer.wrap("COMMIT|txn_2001|".getBytes())
-    );
-    wal.createAndAppendBatch(batch);
+  String largeData = "x".repeat(20_000); // Spans multiple 8KB pages
+  WALEntry entry = wal.createAndAppend(ByteBuffer.wrap(largeData.getBytes(StandardCharsets.UTF_8)));
+  wal.sync();
 }
 ```
-### Reading
+
+### Reading (Reactive Streams `Publisher<WALEntry>`)
+
+All read methods return `org.reactivestreams.Publisher<WALEntry>`. With Project Reactor (already on Pintor's classpath), wrap them in `Flux.from(...)`:
 
 ```java
+import java.time.Instant;
+import java.util.List;
+import reactor.core.publisher.Flux;
+
 try (WriteAheadLog wal = new FileBasedWAL(Paths.get("/path/to/wal"))) {
-    // Read from sequence
-    List<WALEntry> entries = wal.readFrom(0L);
-    
-    // Read sequence range
-    List<WALEntry> rangeEntries = wal.readRange(5L, 10L);
-    
-    // Point-in-time recovery
-    Instant recoveryPoint = Instant.parse("2025-08-28T10:30:00Z");
-    List<WALEntry> timeEntries = wal.readFrom(recoveryPoint);
-    
-    // Read timestamp range
-    Instant startTime = Instant.parse("2025-08-28T10:00:00Z");
-    Instant endTime = Instant.parse("2025-08-28T11:00:00Z");
-    List<WALEntry> timeRangeEntries = wal.readRange(startTime, endTime);
+  // Read from sequence number (inclusive)
+  List<WALEntry> entries = Flux.from(wal.readFrom(0L)).collectList().block();
+
+  // Read sequence range (inclusive)
+  List<WALEntry> rangeEntries = Flux.from(wal.readRange(5L, 10L)).collectList().block();
+
+  // Point-in-time read from timestamp (inclusive)
+  Instant recoveryPoint = Instant.parse("2025-08-28T10:30:00Z");
+  List<WALEntry> timeEntries = Flux.from(wal.readFrom(recoveryPoint)).collectList().block();
+
+  // Read timestamp range (inclusive)
+  Instant startTime = Instant.parse("2025-08-28T10:00:00Z");
+  Instant endTime = Instant.parse("2025-08-28T11:00:00Z");
+  List<WALEntry> timeRangeEntries = Flux.from(wal.readRange(startTime, endTime)).collectList().block();
 }
 ```
 
-### Recovery
+### Recovery on reopen
 
-The WAL automatically recovers the last sequence number and entry count when reopened:
+Opening a `FileBasedWAL` on an existing directory reads the last 45-byte page header of the newest segment in O(1) to restore the sequence counter:
 
 ```java
-// First session
+Path walDir = Paths.get("/path/to/wal");
+
+// Session 1
 try (WriteAheadLog wal = new FileBasedWAL(walDir)) {
-    WALEntry entry = wal.createAndAppend(ByteBuffer.wrap("data".getBytes()));
-    // Application crashes here
-}
+  wal.createAndAppend(ByteBuffer.wrap("data".getBytes(StandardCharsets.UTF_8)));
+} // close() syncs buffered data to disk
 
-// Second session - automatic recovery
+// Session 2 - recovers last sequence number
 try (WriteAheadLog wal = new FileBasedWAL(walDir)) {
-    // Automatically recovers last sequence number
-    long lastSeq = wal.getCurrentSequenceNumber();
-    // Continue operations with proper sequence number continuation
-    WALEntry newEntry = wal.createAndAppend(ByteBuffer.wrap("recovered_data".getBytes()));
-    System.out.println("New entry sequence: " + newEntry.getSequenceNumber()); // Will be lastSeq + 1
+  long lastSeq = wal.getCurrentSequenceNumber();
+  WALEntry next =
+      wal.createAndAppend(ByteBuffer.wrap("recovered_data".getBytes(StandardCharsets.UTF_8)));
+  // next.getSequenceNumber() == lastSeq + 1
 }
 ```
 
-### File Rotation Hooks
+### Configuration & File Rotation Hooks
 
-Configure callbacks for file rotation events to enable archival, backup, and disaster recovery:
+`FileBasedWAL` accepts `maxFileSize` (in bytes, default `64MB`) and `pageSizeKB` (`4`, `8`, `16`, `32`, or `64` as a `byte`, default `(byte) 8`), plus an optional `FileRotationCallback`:
 
 ```java
-FileRotationCallback callback = (firstSeq, firstTimestamp, lastSeq, lastTimestamp, filePath) -> {
-    // Archive to S3
-    s3Client.uploadFile(filePath, "backup-bucket/wal/" + filePath.getFileName());
-    
-    // Log rotation event
-    logger.info("Rotated WAL file {} with sequences {}-{}", 
-                filePath, firstSeq, lastSeq);
-};
+import com.github.lukaszbudnik.wal.FileRotationCallback;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-try (WriteAheadLog wal = new FileBasedWAL(walDir, callback)) {
-    // Callback triggered automatically on file rotation
-    wal.createAndAppend(ByteBuffer.wrap("data".getBytes()));
+Logger logger = LoggerFactory.getLogger("wal");
+
+// Default configuration: 64MB max file size, 8KB pages
+try (WriteAheadLog defaultWal = new FileBasedWAL(walDir)) {
+  // ...
+}
+
+// Custom configuration: 64MB max file size, 16KB pages
+try (WriteAheadLog customWal = new FileBasedWAL(walDir, 64 * 1024 * 1024, (byte) 16)) {
+  // ...
+}
+
+// With file rotation hook (invoked synchronously during rotation while holding the write lock;
+// keep callback logic fast or hand off slow I/O such as cloud uploads to an executor)
+FileRotationCallback callback =
+    (firstSeq, firstTimestamp, lastSeq, lastTimestamp, filePath) -> {
+      logger.info(
+          "Rotated WAL file {} (sequences {}-{}, {}..{})",
+          filePath,
+          firstSeq,
+          lastSeq,
+          firstTimestamp,
+          lastTimestamp);
+    };
+
+try (WriteAheadLog walWithHook = new FileBasedWAL(walDir, 64 * 1024 * 1024, (byte) 8, callback)) {
+  // ...
 }
 ```
 
-## Architecture
+### Truncation
 
-### Core Components
+`truncate(long upToSequenceNumber)` removes complete WAL segment files whose highest sequence number is strictly less than `upToSequenceNumber`. Individual entries inside a file are never rewritten in place.
 
-- **WALPageHeader**: POJO for the page header with sequence/timestamp ranges, entry count, and CRC32. Enables O(1) recovery and efficient range queries.
-- **WALEntry**: POJO for the actual log entry. Immutable data record containing sequence number, timestamp, and user data (ByteBuffer).
-- **WriteAheadLog**: Interface for WAL contracts.
-- **FileBasedWAL**: File-based implementation with rotation and CRC32. Thread-safe high-level API providing entry creation, batch operations, reading, and recovery.
-
-### Storage Format
-
-#### WAL Log Files: `wal-{index}.log`
-
-A WAL file, such as `wal-0.log`, is a collection of fixed-size pages. Page size is configurable (4KB, 8KB, 16KB, 32KB, or 64KB) with 8KB as the default. The file grows as new data is written, and a new file is created (rotated) when the size limit is reached (default: 64MB).
-
-```
-+-------------------------------------------------+
-|                    wal-0.log                    |
-+-------------------------------------------------+
-|   WAL Page 1 (configurable size, default 8KB)   |
-+-------------------------------------------------+
-|   WAL Page 2 (configurable size, default 8KB)   |
-+-------------------------------------------------+
-|                       ...                       |
-+-------------------------------------------------+
-|   WAL Page N (configurable size, default 8KB)   |
-+-------------------------------------------------+
+```java
+wal.truncate(500L);
 ```
 
-#### Page Structure
-
-Each page consists of a fixed-size header and a data section that contains the WAL entries. Page size is configurable (4KB, 8KB, 16KB, 32KB, or 64KB) with 8KB as the default.
-
-```
-+------------------------------------------------+
-|          WAL Page (configurable size)          |
-+------------------------------------------------+
-|  +------------------------------------------+  |
-|  |           Page Header (45 bytes)         |  |
-|  +------------------------------------------+  |
-|  |  Magic Number (4B)                       |  |
-|  |  Version (1B)                            |  |
-|  |  First Sequence (8B)                     |  |
-|  |  Last Sequence (8B)                      |  |
-|  |  First Timestamp (8B)                    |  |
-|  |  Last Timestamp (8B)                     |  |
-|  |  Entry Count (2B)                        |  |
-|  |  Continuation Flags (1B)                 |  |
-|  |  Page Size KB (1B)                       |  |
-|  |  Header CRC32 (4B)                       |  |
-|  +------------------------------------------+  |
-|  |           Data Section (page_size - 45)  |  |
-|  +------------------------------------------+  |
-|  |  WAL Entry 1 (Variable Length)           |  |
-|  |  WAL Entry 2 (Variable Length)           |  |
-|  |  ...                                     |  |
-|  |  Free Space                              |  |
-|  +------------------------------------------+  |
-+------------------------------------------------+
-```
-
-- **Page Header Fields (45 bytes)**:
-  - Magic Number (4B) - `0xDEADBEEF` for validation
-  - Version (1B) - Storage format version, starting at 1
-  - First Sequence (8B) - Lowest sequence number in page
-  - Last Sequence (8B) - Highest sequence number in page
-  - First Timestamp (8B) - Earliest entry timestamp milliseconds in page
-  - Last Timestamp (8B) - Latest entry timestamp milliseconds in page
-  - Entry Count (2B) - Number of entries in page
-  - Continuation Flags (1B) - FIRST_PART=1, MIDDLE_PART=2, LAST_PART=4, FIRST_PART|LAST_PART=5
-  - Page Size KB (1B) - Page size in KB (4, 8, 16, 32, or 64)
-  - Header CRC32 (4B) - Validates header integrity
-- **Data Section (page_size - 45 bytes)** - Contains WAL entries or continuation data for entries spanning multiple pages (for more see: [Record Spanning Examples](#record-spanning-examples))
-- **Free Space** - Unused bytes at page end, occurs when:
-  - Page is flushed before completely full by either manual sync or read operations (for more see: [Page Flushing to Disk](#page-flushing-to-disk))
-  - Next entry is too large to fit in remaining space
-
-#### WAL Entry Structure
-
-Entries are stored sequentially in the data section of a page. An entry is composed of a fixed-size header and a variable-length data payload.
-
-- Entry Type (1B) - DATA=1, CHECKPOINT=2
-- Sequence Number (8B)
-- Timestamp Milliseconds (8B)
-- Data Length (4B)
-- Data (variable)
-- CRC32 (4B)
-
-```
-+------------------------------------+
-|    WAL Entry (Variable Length)     |
-+------------------------------------+
-|  Entry Type (1B)                   |
-+------------------------------------+     
-|  Sequence Number (8B)              |
-+------------------------------------+
-|  Timestamp (8B)                    |
-+------------------------------------+
-|  Data Length (4B)                  |
-+------------------------------------+
-|  Data (Variable Length)            |
-+------------------------------------+
-|  CRC32 (4B)                        |
-+------------------------------------+
-```
-
-### Page Flushing to Disk
-
-Pages and WAL entries are buffered in memory and written to disk when any of the following conditions occur:
-
-1. Page becomes full - When the current page reaches capacity
-2. Manual sync - When sync() method is called explicitly for durability
-3. Reading from log - When any of the read*() methods are called to make sure all data is on disk
-4. WAL closure - When close() method is called to ensure all data is persisted
-
-In version 1.1.0 Pintor optimizes page space utilization by using available space (>= 25 bytes) for spanning entry first parts, reducing wasted space. The implementation is backward compatible - version 1.1.0 can read files created by version 1.0.0 without any issues.
-
-### Record Spanning Examples
-
-**Page Structure**: Each page is 4096 bytes with a 45-byte header, leaving 4051 bytes for data. Each entry has 25-byte header and a variable length data.
-
-**Multiple Small Entries (fit in one page):**
-
-```
-Page 1 (4096 bytes): [Header: 45 bytes, flags=0, seq=101-103]
-  Entry 101: 175 bytes (25 byte header + 150 byte data)
-  Entry 102: 175 bytes (25 byte header + 150 byte data)
-  Entry 103: 175 bytes (25 byte header + 150 byte data)
-  Total used: 45 + 525 = 570 bytes, Free space: 3,526 bytes
-```
-
-**Large Entry Spanning with Mixed Content (10KB entry):**
-
-```
-Entry 203: 10,225 byte data
-
-Page 1 (4096 bytes): [Header: 45 bytes, flags=FIRST_PART, seq=200-203]
-  Entry 200: 175 bytes (complete entry)
-  Entry 201: 175 bytes (complete entry)
-  Entry 202: 175 bytes (complete entry)
-  Entry 203: 3,526 bytes (25 byte header + 3,501 bytes of data)
-  Total used: 45 + 525 + 3,526 = 4,096 bytes, Free space: 0 bytes
-
-Entry 203 remaining bytes to write: 6,724 bytes
-
-Page 2 (4096 bytes): [Header: 45 bytes, flags=MIDDLE_PART, seq=203-203]
-  Entry 203 continuation: 4,051 bytes (25 byte header + 4,026 bytes of data)
-  Total used: 45 + 4,051 = 4,096 bytes, Free space: 0 bytes
-
-Remaining entry 203 to write: 2,698 bytes
-
-Page 3 (4096 bytes): [Header: 45 bytes, flags=LAST_PART, seq=203-207]
-  Entry 203 final data: 2,723 bytes (25 byte header + 2,698 bytes of data)
-  Entry 204: 200 bytes (complete entry)
-  Entry 205: 200 bytes (complete entry)
-  Entry 206: 200 bytes (complete entry)
-  Entry 207: 200 bytes (complete entry)
-  Total used: 45 + 2,723 + 800 = 3,568, Free space: 528 bytes
-```
-
-**Entry Spanning Single Page (FIRST_PART | LAST_PART):**
-
-```
-Entry 304: 4,096 byte data
-Entry 305: 3,456 byte data
-
-Page 1 (4096 bytes): [Header: 45 bytes, flags=FIRST_PART, seq=300-304]
-  Entry 300: 200 bytes (complete entry)
-  Entry 301: 200 bytes (complete entry)
-  Entry 302: 200 bytes (complete entry)
-  Entry 303: 200 bytes (complete entry)
-  Entry 304: 3,251 bytes (FIRST_PART, 25 byte header + 3,226 bytes of data)
-  Total used: 45 + 800 + 3,251 = 4,096, Free space: 0 bytes
-
-Entry 304 remaining bytes to write: 870 bytes
-
-Page 2 (4096 bytes): [Header: 45 bytes, flags=FIRST_PART | LAST_PART, seq=304-305]
-  Entry 304: 895 bytes (LAST_PART, 25 byte header + 870 bytes of data)
-  Entry 305: 3,156 bytes (FIRST_PART, 25 byte header + 3,131 bytes of data)
-  Total used: 45 + 895 + 3,156 = 4,096, Free space: 0 bytes
-
-Entry 305 remaining bytes to write: 325 bytes
-
-Page 3 (4096 bytes): [Header: 45 bytes, flags=LAST_PART, seq=305-305]
-  Entry 305: 350 bytes (LAST_PART, 25 byte header + 325)
-  Total used: 45 + 350 = 395, Free space: 3,701 bytes
-```
-
-**Key Rules:**
-- Every page always has a 45-byte header
-- Every entry always has a 25-byte header
-- Continuation flags indicate spanning record parts: FIRST_PART=1, MIDDLE_PART=2, LAST_PART=4, FIRST_PART|LAST_PART=5
-- Multiple complete entries can coexist with spanning entry parts in the same page
-- When FIRST_PART flag is set with multiple entries, only the last entry in sequence range is spanning
-- When LAST_PART flag is set with multiple entries, only the first entry in sequence range is spanning
-- FIRST_PART | LAST_PART combination indicates both spanning parts exist in the same page
-- First/Last sequence in header reflects all entry sequences present in that page
-- **Spanning entries are always written to the same WAL file** - a logical entry is never split across multiple WAL files
-- **WAL files can exceed the configured `maxFileSize`** to accommodate complete spanning entries. Entry atomicity takes precedence over file size limits. This ensures data consistency and simplifies recovery logic at the cost of potentially larger files.
-
-### Recovery Process:
-1. Seek to last page boundary in newest file
-2. Read 45-byte page header from the last page
-3. Extract sequence and timestamp metadata instantly from header
-4. Check continuation flags to understand page content type
-5. Total recovery time: O(1) regardless of file size
-
-### Reading from sequence number range or timestamp range
-
-1. Scan all WAL files: Read the first and last page headers from each WAL file
-2. Filter overlapping files: Build a list of WAL files whose sequence/timestamp ranges overlap with the requested range
-3. Process overlapping files: For each overlapping WAL file, read all pages
-4. Skip non-overlapping pages: Within each file, skip pages whose ranges don't overlap with the requested range
-5. Filter and return entries: From overlapping pages, return only WAL entries that fall within the requested range
-
-## Optimized Range Query Algorithm
-
-Pintor employs a two-level binary search optimization for efficient range queries, leveraging the sorted nature of both WAL files and pages within files.
-
-### Algorithm Overview
-
-**File-level Binary Search:**
-1. Binary search WAL file list (`wal-0.log`, `wal-1.log`, etc.) to identify files whose ranges intersect with the query range
-2. Read only the first and last page headers from candidate files during the search
-3. Complexity: O(log(files)) instead of O(files)
-
-**Page-level Binary Search:**
-1. Within each intersecting file, binary search page headers to find the first and last pages that overlap with the query range
-2. Read only necessary page headers during the search
-3. Complexity: O(log(pages_per_file)) instead of O(pages_per_file)
-
-### Performance Benefits
-
-- **Reduced I/O**: Only reads headers from files/pages that could contain relevant data
-- **Logarithmic scaling**: Query time scales with log(data_size) rather than linearly
-- **Efficient seeking**: Direct jump to relevant pages without scanning intermediate content
-
-### Search Guarantees
-
-- **File ordering**: WAL files maintain non-overlapping, chronologically ordered ranges
-- **Page ordering**: Pages within files maintain strictly increasing sequence/timestamp ranges
-- **Range integrity**: Binary search correctness guaranteed by monotonic ordering at both levels
-
-This optimization is particularly effective for:
-- Large WAL deployments with many files
-- Sparse range queries (small ranges within large datasets)
-- Point-in-time recovery scenarios
+---
 
 ## API Summary
 
-Pintor is lightweight with minimal external dependencies, relying only on:
-- [Project Reactor](https://projectreactor.io/) for streaming large amounts of data efficiently. All read operations return reactive `Publisher<WALEntry>`  that enable backpressure handling and prevent memory exhaustion when processing large datasets.
-- [SLF4J](https://www.slf4j.org/) for structured logging and diagnostics.
+Pintor has two runtime dependencies:
+- [Project Reactor](https://projectreactor.io/) (`reactor-core`) for `Publisher<WALEntry>` read streams.
+- [SLF4J](https://www.slf4j.org/) (`slf4j-api`) for logging.
 
-### WriteAheadLog
+### `WriteAheadLog`
 
-- `WALEntry createAndAppend(ByteBuffer data)`: Create single entry from ByteBuffer.
-- `List<WALEntry> createAndAppendBatch(List<ByteBuffer> dataList)`: Batch create from ByteBuffers.
-- `Publisher<WALEntry> readFrom(long fromSequenceNumber)`: Read entries from sequence number.
-- `Publisher<WALEntry> readFrom(Instant fromTimestamp)`: Read entries from timestamp.
-- `Publisher<WALEntry> readRange(long fromSequenceNumber, long toSequenceNumber)`: Read entries in sequence range.
-- `Publisher<WALEntry> readRange(Instant fromTimestamp, Instant toTimestamp)`: Read entries in timestamp range.
-- `void sync()`: Force sync to disk.
-- `void truncate(long upToSequenceNumber)`: Truncate log up to sequence.
-- `long getCurrentSequenceNumber()`: Get last sequence number.
-- `long getNextSequenceNumber()`: Get next available sequence.
-- `long size()`: Get entry count.
-- `boolean isEmpty()`: Check if WAL is empty.
+| Method | Description |
+|---|---|
+| `WALEntry createAndAppend(ByteBuffer data)` | Assigns the next sequence number and appends a single entry to the page buffer. |
+| `List<WALEntry> createAndAppendBatch(List<ByteBuffer> dataList)` | Assigns consecutive sequence numbers and appends a batch of entries under one write lock. |
+| `void sync()` | Flushes the current page buffer (if non-empty) and calls `FileDescriptor.sync()`. |
+| `Publisher<WALEntry> readFrom(long fromSequenceNumber)` | Reads entries with sequence `>= fromSequenceNumber`. |
+| `Publisher<WALEntry> readRange(long fromSequenceNumber, long toSequenceNumber)` | Reads entries in `[fromSequenceNumber, toSequenceNumber]`. |
+| `Publisher<WALEntry> readFrom(Instant fromTimestamp)` | Reads entries with timestamp `>= fromTimestamp`. |
+| `Publisher<WALEntry> readRange(Instant fromTimestamp, Instant toTimestamp)` | Reads entries in `[fromTimestamp, toTimestamp]`. |
+| `void truncate(long upToSequenceNumber)` | Deletes complete WAL files whose max sequence is `< upToSequenceNumber`. |
+| `long getCurrentSequenceNumber()` | Last assigned sequence number, or `-1` if empty. |
+| `long getNextSequenceNumber()` | Next sequence number to be assigned (`current + 1`, starts at `0`). |
+| `long size()` | Returns `currentSequenceNumber + 1` (cumulative count; does not currently decrease after `truncate()`). |
+| `boolean isEmpty()` | Returns `currentSequenceNumber == -1`. |
+| `WALMetrics getMetrics()` | Returns cumulative atomic operational counters. |
+| `void close()` | Syncs buffered data and closes the active WAL file. |
 
-### WALMetrics
-
-WALMetrics provides comprehensive operational statistics for monitoring and performance analysis:
+### `WALMetrics`
 
 ```java
 WALMetrics metrics = wal.getMetrics();
 
-// Write metrics
+// Write counters
 long entriesWritten = metrics.getEntriesWritten();
-long bytesWritten = metrics.getBytesWritten();
-long pagesWritten = metrics.getPagesWritten();
-long filesCreated = metrics.getFilesCreated();
+long bytesWritten   = metrics.getBytesWritten();
+long pagesWritten   = metrics.getPagesWritten();
+long filesCreated   = metrics.getFilesCreated();
 
-// Read metrics
-long entriesRead = metrics.getEntriesRead();
-long pagesRead = metrics.getPagesRead();
-long rangeQueries = metrics.getRangeQueries();
+// Read counters
+long entriesRead    = metrics.getEntriesRead();
+long pagesRead      = metrics.getPagesRead();
+long rangeQueries   = metrics.getRangeQueries();
 
-// I/O efficiency metrics
-long filesScanned = metrics.getFilesScanned();
-long pagesScanned = metrics.getPagesScanned();
+// Scan counters
+long filesScanned   = metrics.getFilesScanned();
+long pagesScanned   = metrics.getPagesScanned();
 ```
 
-**Key Metrics:**
-- **Write Operations**: Track entries written, total bytes, pages written, and file creation
-- **Read Operations**: Monitor entries read, pages read, and query patterns
-- **I/O Efficiency**: Measure files and pages scanned for performance optimization
-- **Thread-Safe**: All counters use atomic operations for concurrent access
-- **Cumulative**: Metrics accumulate across the lifetime of the WAL instance
+---
 
-### Configuration
+## Current Status & Known Limitations
 
-```java
-// Default configuration (64MB file size, 4KB pages)
-WriteAheadLog wal = new FileBasedWAL(walDirectory);
+Pintor is honest about what works today and what still needs fixing. Every item below is tracked with concrete acceptance criteria in [ROADMAP.md](ROADMAP.md):
 
-// Custom page size configuration
-WriteAheadLog wal = new FileBasedWAL(
-    walDirectory,
-    64 * 1024 * 1024,  // max file size (default: 64MB)
-    8                  // page size in KB (4, 8, 16, 32, or 64)
-);
-```
+- **Durability semantics**: `createAndAppend()` and `createAndAppendBatch()` write into an in-memory page buffer; data is flushed and `fsync`'d only when a page fills, on `sync()`, before a read, or on `close()`. Configurable sync policies (e.g. `fsync` per write) are not yet implemented ([ROADMAP.md §3.1](ROADMAP.md#31-configurable-sync-policies--builder--config-api-)).
+- **Spanning entries**: a page containing a spanning entry's `LAST_PART` does not currently reset its in-memory buffer unless file rotation happens immediately, which causes issues for small entries or another spanning entry written right after it. Mixed-page packing and combined `FIRST_PART | LAST_PART` reads are not yet working reliably ([ROADMAP.md §1.1](ROADMAP.md#11-fix-spanning-entry-buffer-lifecycle-combined-flags-and-mixed-pages-)).
+- **Read concurrency**: write operations use a `ReentrantReadWriteLock` write lock, but `readRange()` does not currently acquire the read lock while inspecting `walFiles`, so concurrent reads alongside rotations or `truncate()` are not yet race-free ([ROADMAP.md §1.2](ROADMAP.md#12-fix-read-concurrency-visibility-size-and-post-close-safety-)).
+- **Range query complexity**: file selection uses binary search (`O(log(files))`), while pages inside each overlapping file are currently scanned linearly (`O(pages)`). True page-level binary search is tracked in [ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-).
+- **Backpressure**: read methods return `Publisher<WALEntry>`, but currently push entries eagerly via `Flux.create(..., BUFFER)` rather than honoring downstream demand ([ROADMAP.md §2.2](ROADMAP.md#22-honor-reactive-streams-backpressure-in-readrange--readfrom-)).
+- **Crash recovery & `truncate()`**: recovery expects a page-aligned newest file (no torn-tail truncation yet) and resets sequence to `-1` if the newest file is empty; `truncate()` currently scans files byte-by-byte instead of reading page headers ([ROADMAP.md §1.3–1.4](ROADMAP.md#13-fix-truncate-to-use-o1-page-headers-and-protect-the-active-wal-file-)).
+- **`ByteBuffer` position**: `WALEntry` currently calls `rewind()` on a duplicate of the input buffer, reading from index `0` instead of the caller's current `position()` ([ROADMAP.md §1.5](ROADMAP.md#15-fix-bytebuffer-slicing-empty-payloads-input-validation-and-batch-atomicity-)).
+- **Rotation callbacks**: `FileRotationCallback` executes synchronously while holding the write lock ([ROADMAP.md §3.2](ROADMAP.md#32-non-blocking-file-rotation-callbacks--checkpoint-entry-decision-)).
 
-### Flexible Data Handling
-
-Pintor's data entries are intentionally designed to use `ByteBuffer` to maximize flexibility. This allows developers to send any data structure - such as JSON, serialized objects, or custom binary formats - without being constrained by a rigid schema. For example, you can include custom fields like transaction IDs, operation types, or metadata in the payload. These fields can later be used for custom filtering during reads or recovery, enabling application-specific logic like transaction tracking or selective replay.
-
-#### Example: JSON with ByteBuffer
-```java
-try (WriteAheadLog wal = new FileBasedWAL(Paths.get("/path/to/wal"))) {
-    ByteBuffer jsonData = ByteBuffer.wrap("{\"txnId\":\"txn_4001\",\"operation\":\"INSERT\"}".getBytes());
-    WALEntry entry = wal.createAndAppend(jsonData);
-}
-```
-
-#### Example: Structured Data with ByteBuffer
-```java
-try (WriteAheadLog wal = new FileBasedWAL(Paths.get("/path/to/wal"))) {
-    ByteBuffer buffer = ByteBuffer.allocate(128)
-        .putInt(4001) // Transaction ID
-        .put("INSERT".getBytes());
-    buffer.flip();
-    WALEntry entry = wal.createAndAppend(buffer);
-}
-```
+---
 
 ## Contributing
 
-We welcome contributions to make Pintor even better! Here's how:
+Contributions — including well-tested, AI-assisted pull requests — are explicitly welcome!
 
-1. Fork the repo and create a branch.
-2. Follow Google Java code style.
-3. Add tests for changes.
-4. Submit a pull request.
+1. Pick an open item (`⬜`) from [ROADMAP.md](ROADMAP.md) (or open an issue to discuss a new idea).
+2. Fork the repo and create a feature branch.
+3. Follow the item's **Acceptance criteria** and keep backward compatibility with the v1 fixtures under `src/test/resources/v1-wal-files/`.
+4. Format and verify locally before opening a PR:
+   ```bash
+   ./gradlew spotlessApply build
+   ```
+   (`build` runs unit tests, Spotless formatting checks, and enforces the 80% JaCoCo line/branch coverage gate.)
+5. Submit a pull request referencing the roadmap item.
 
-Report bugs or suggest features via GitHub Issues.
+---
 
 ## License
-Apache 2.0 License - see LICENSE file.
 
+Apache 2.0 License — see [LICENSE](LICENSE).
