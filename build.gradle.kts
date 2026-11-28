@@ -2,7 +2,7 @@ plugins {
     id("java")
     id("jacoco")
     id("maven-publish")
-    id("com.diffplug.spotless") version "8.1.0"
+    id("com.diffplug.spotless") version "8.12.0"
 }
 
 group = "com.github.lukaszbudnik"
@@ -53,11 +53,11 @@ jacoco {
 }
 
 dependencies {
-    val reactorVersion = "3.8.1"
-    val mockitoVersion = "5.21.0"
-    val junitVersion = "6.0.1"
-    val slf4jVersion = "2.0.17"
-    val logbackVersion = "1.5.22"
+    val reactorVersion = "3.9.0"
+    val mockitoVersion = "5.24.0"
+    val junitVersion = "6.1.3"
+    val slf4jVersion = "2.0.20"
+    val logbackVersion = "1.6.8"
 
     implementation("org.slf4j:slf4j-api:$slf4jVersion")
     implementation("io.projectreactor:reactor-core:$reactorVersion")
