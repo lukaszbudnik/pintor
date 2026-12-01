@@ -54,7 +54,7 @@ jacoco {
 
 dependencies {
     val reactorVersion = "3.9.0"
-    val mockitoVersion = "5.24.0"
+    val mockitoVersion = "5.25.0"
     val junitVersion = "6.1.3"
     val slf4jVersion = "2.0.20"
     val logbackVersion = "1.6.8"
