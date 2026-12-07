@@ -6,7 +6,7 @@
 
 ## Overview
 
-Pintor is a file-based, fixed-page Write Ahead Log (WAL) library in Java 17 (`com.github.lukaszbudnik.wal`). Entries are buffered into fixed-size pages in memory, flushed sequentially to rotated segment files (`wal-0.log`, `wal-1.log`, ...), verified with CRC32 checksums, and replayed via Reactive Streams `Publisher<WALEntry>` queries over sequence numbers or timestamps.
+Pintor is a file-based, fixed-page Write Ahead Log (WAL) library in Java 25 LTS (`com.github.lukaszbudnik.wal`). Entries are buffered into fixed-size pages in memory, flushed sequentially to rotated segment files (`wal-0.log`, `wal-1.log`, ...), verified with CRC32 checksums, and replayed via Reactive Streams `Publisher<WALEntry>` queries over sequence numbers or timestamps.
 
 ---
 

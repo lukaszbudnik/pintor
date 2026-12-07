@@ -20,3 +20,8 @@
 - [ ] All acceptance criteria in [`ROADMAP.md`](ROADMAP.md) satisfied and covered by JUnit tests (including `BackwardCompatibilityTest`)
 - [ ] Local quality gates passed (`./gradlew spotlessCheck`, `./gradlew build` with JaCoCo >= 80%, and `./gradlew performanceTest` if hot paths changed)
 - [ ] Documentation updated (`README.md`, `ARCHITECTURE.md`, and `ROADMAP.md` status + Work log)
+
+## Development & Verification Metrics *(optional — recommended for AI agents)*
+
+<!-- Paste output of: python3 .agents/skills/implement-roadmap-item/scripts/collect_dev_metrics.py report -->
+<!-- Captures wall-clock time, ./gradlew verification rounds, JUnit/JaCoCo results, diff footprint, and (when exposed by runtime) token usage. -->
