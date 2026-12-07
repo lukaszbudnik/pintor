@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -628,7 +629,8 @@ class FileBasedWALTest {
     // Use a small file size to force rotation - FileBasedWAL.PAGE_SIZE
     try (FileBasedWAL smallWal =
         new FileBasedWAL(tempDir.resolve("small_timestamp"), 4096, (byte) 4)) {
-      Instant startTime = Instant.now();
+      // Truncate to millisecond precision to match on-disk WAL epoch-millis timestamps
+      Instant startTime = Instant.now().truncatedTo(ChronoUnit.MILLIS);
 
       // Add enough entries to trigger file rotation
       for (int i = 0; i < 20; i++) {
