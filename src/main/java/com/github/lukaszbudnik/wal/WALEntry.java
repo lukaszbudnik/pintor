@@ -77,21 +77,35 @@ public class WALEntry {
    * @throws WALException if the data is invalid or CRC32 validation fails
    */
   static WALEntry deserialize(byte[] data) throws WALException {
-    if (data.length < FileBasedWAL.ENTRY_HEADER_SIZE) { // Minimum size: 1+8+8+4+4 bytes
+    return deserialize(data, 0, data.length);
+  }
+
+  /**
+   * Deserialize a WAL entry from a slice of binary data with CRC32 validation without copying the
+   * input slice.
+   *
+   * @param data the backing byte array containing the serialized entry
+   * @param offset the starting offset in {@code data}
+   * @param length the number of bytes available from {@code offset}
+   * @return the deserialized WAL entry
+   * @throws WALException if the data is invalid or CRC32 validation fails
+   */
+  static WALEntry deserialize(byte[] data, int offset, int length) throws WALException {
+    if (length < FileBasedWAL.ENTRY_HEADER_SIZE) { // Minimum size: 1+8+8+4+4 bytes
       throw new WALException("Invalid entry data: too short");
     }
 
-    ByteBuffer buffer = ByteBuffer.wrap(data);
+    ByteBuffer buffer = ByteBuffer.wrap(data, offset, length);
 
     // Read entry fields
-    byte entryType = buffer.get();
+    buffer.get(); // entryType (covered by CRC32 below)
     long sequenceNumber = buffer.getLong();
     long timestampMillis = buffer.getLong();
     int dataLength = buffer.getInt();
 
-    int crc32Lenght = 4;
+    int crc32Length = 4;
 
-    if (dataLength < 0 || buffer.remaining() < dataLength + crc32Lenght) {
+    if (dataLength < 0 || buffer.remaining() < dataLength + crc32Length) {
       throw new WALException("Invalid entry data: invalid data length");
     }
 
@@ -100,18 +114,9 @@ public class WALEntry {
     buffer.get(entryData);
     int storedCrc = buffer.getInt();
 
-    // Validate CRC32
+    // Validate CRC32 directly over the input slice (header + data, excluding trailing 4-byte CRC)
     CRC32 crc = new CRC32();
-    ByteBuffer validationBuffer =
-        ByteBuffer.allocate(
-            FileBasedWAL.ENTRY_HEADER_SIZE + dataLength - crc32Lenght); // header + data - crc32
-    validationBuffer.put(entryType);
-    validationBuffer.putLong(sequenceNumber);
-    validationBuffer.putLong(timestampMillis);
-    validationBuffer.putInt(dataLength);
-    validationBuffer.put(entryData);
-    validationBuffer.flip();
-    crc.update(validationBuffer);
+    crc.update(data, offset, FileBasedWAL.ENTRY_HEADER_SIZE + dataLength - crc32Length);
 
     if ((int) crc.getValue() != storedCrc) {
       throw new WALException("Entry CRC32 validation failed for sequence " + sequenceNumber);

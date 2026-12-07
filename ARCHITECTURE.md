@@ -133,24 +133,26 @@ flowchart TD
 Flushes are triggered when:
 1. Remaining space in `currentPageBuffer` drops below `ENTRY_HEADER_SIZE` (25 bytes).
 2. An entry fits in an empty page (`<= pageDataSize`) but not in the current page.
-3. A spanning entry fills a `FIRST_PART` or `MIDDLE_PART` page, or completes a `LAST_PART` page with `< 25` bytes left or `currentFile.length() + pageSize >= maxFileSize`.
+3. A spanning entry completes a `LAST_PART` page with `< 25` bytes left, `currentFile.length() + pendingBytes + pageSize >= maxFileSize`, or `pendingBytes >= 1MB`.
 4. `sync()` is called explicitly.
 5. Any `readFrom()` or `readRange()` subscription starts (calls `sync()` before reading).
-6. `close()` is called.
+6. `truncate()` is called (flushes buffered pages before evaluating segment sequences).
+7. `close()` is called.
 
-Because `createAndAppend()` and `createAndAppendBatch()` do not call `sync()` unless a page happens to fill, writes are **buffered in memory** until one of the triggers above fires.
+Because `createAndAppend()` and `createAndAppendBatch()` do not call `sync()` unless a page or pending spanning batch flushes, writes are **buffered in memory** until one of the triggers above fires.
 
 ### Spanning Entries & Mixed-Page Packing
 
 When `entrySize > pageDataSize`, `writeSpanningEntry()` slices the single serialized `byte[]` (`25 + dataLength` bytes) across multiple consecutive pages:
 - Continuation pages (`MIDDLE_PART`, `LAST_PART`) carry **raw continuation slices** of the single serialized entry byte array — they do **not** add another 25-byte entry header per page.
 - If the current page has at least `ENTRY_HEADER_SIZE` (25 bytes) remaining, `FIRST_PART` is packed directly after any existing complete entries or prior `LAST_PART` tail, incrementing `entryCount` and OR-ing `FIRST_PART` into `currentPageContinuationFlags` (`FIRST_PART` = 1 or `FIRST_PART | LAST_PART` = 5).
-- `MIDDLE_PART` pages fill the entire data section (`entryCount = 0`, `flags = MIDDLE_PART` = 2) and flush immediately without rotating.
-- `LAST_PART` pages (`entryCount = 0` initially, `flags = LAST_PART` = 4) stay buffered in memory when `remaining >= 25` bytes and `currentFile.length() + pageSize < maxFileSize`, allowing subsequent complete entries or the next spanning entry's `FIRST_PART` to share the remaining page space. When `currentFile.length() + pageSize >= maxFileSize`, `LAST_PART` flushes immediately so chained spanning entries still rotate cleanly at the segment size limit.
+- `FIRST_PART`, `FIRST_PART | LAST_PART`, and `MIDDLE_PART` pages are sealed into an in-memory `pendingPages` queue rather than written to disk ahead of `LAST_PART`, so disk **never** contains a dangling incomplete spanning entry between `createAndAppend()` and `sync()`.
+- `LAST_PART` pages (`entryCount = 0` initially, `flags = LAST_PART` = 4) stay buffered with their `pendingPages` when `remaining >= 25` bytes, `pendingBytes < 1MB`, and `currentFile.length() + pendingBytes + pageSize < maxFileSize`, allowing subsequent complete entries or the next spanning entry's `FIRST_PART` to share the remaining page space. When flushed, all `pendingPages` plus `currentPageBuffer` are written contiguously with a single `fd.sync()`.
 - Every non-`MIDDLE_PART` page is parsed on read in strict region order:
   1. `LAST_PART` tail (if `isLastPart()`): consumes the exact remaining byte count (`25 + dataLength - bytesConsumed`) determined from the `FIRST_PART` entry header.
   2. Zero or more complete entries (`pos + 25 + dataLength <= dataSize`).
   3. Optional trailing `FIRST_PART` slice extending to the end of the page (`pos + 25 + dataLength > dataSize`).
+- Backward compatibility: legacy `1.0.0` stale `NO_CONTINUATION` pages (`v1-wal-files/`) stop scanning cleanly on invalid entry lengths, and legacy released `1.1.0` duplicate `LAST_PART` pages immediately following a completed `LAST_PART` with matching `firstSequence` are logged and skipped without throwing.
 
 ---
 
@@ -193,7 +195,7 @@ When subscribed:
 3. **Level 2 — Page iteration within overlapping files (`emitEntriesFromFile`):**
    - **Currently linear `O(pages)`:** loops `offset = 0; offset + 45 <= fileSize; offset += pageSize`, reading and validating every 45-byte page header in the file.
    - For non-spanning pages (`NO_CONTINUATION`), skips reading the page body unless `query.headerOverlapsRange(header)` is true.
-   - For spanning and mixed pages, tracks exact spanning byte boundaries (`25 + dataLength` from `FIRST_PART`), processes `LAST_PART` before complete entries and any trailing `FIRST_PART`, skips `MIDDLE_PART` disk reads when the spanning entry falls outside the query range, and deserializes/CRC-validates overlapping spanning entries on `LAST_PART`.
+   - For spanning and mixed pages, `SpanningReadState` tracks exact spanning byte boundaries (`25 + dataLength` from `FIRST_PART`), processes `LAST_PART` before complete entries and any trailing `FIRST_PART`, filters mixed-page spanning entries via `RangeQuery.headerEndInRange(header)`, skips disk reads on out-of-range `MIDDLE_PART` and pure `LAST_PART` pages, reuses page/header scratch buffers with slice-based `WALEntry.deserialize(byte[], int, int)`, and deserializes/CRC-validates overlapping spanning entries on `LAST_PART`.
    - Page-level binary search is **not yet implemented** ([ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)).
 4. **Streaming & backpressure:**
    - Entries are emitted synchronously in a tight loop inside `Flux.create(..., BUFFER)`. Downstream `request(n)` backpressure does not throttle disk I/O; excess entries are buffered in heap memory ([ROADMAP.md §2.2](ROADMAP.md#22-honor-reactive-streams-backpressure-in-readrange--readfrom-)).

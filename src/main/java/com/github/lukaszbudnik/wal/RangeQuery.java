@@ -47,6 +47,15 @@ public class RangeQuery<T extends Comparable<T>> {
     return !(comparator.compare(headerTo, from) < 0 || comparator.compare(headerFrom, to) > 0);
   }
 
+  /**
+   * Check whether the final entry recorded in a page header (e.g. a trailing {@code FIRST_PART}
+   * spanning entry on a mixed page) falls within this query range.
+   */
+  boolean headerEndInRange(WALPageHeader header) {
+    T headerTo = headerToExtractor.apply(header);
+    return comparator.compare(headerTo, from) >= 0 && comparator.compare(headerTo, to) <= 0;
+  }
+
   public T getFrom() {
     return from;
   }
