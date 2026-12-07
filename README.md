@@ -2,7 +2,7 @@
 
 **A lightweight, page-based Write Ahead Log (WAL) in pure Java.**
 
-Pintor ("painter" in Spanish — a playful nod to painting WALs) is an embedded Java 17+ Write Ahead Log library built on a fixed-size paged binary format with CRC32 checksums, sequence and timestamp range queries, automatic segment rotation with hooks, and O(1) sequence recovery.
+Pintor ("painter" in Spanish — a playful nod to painting WALs) is an embedded Java 25+ Write Ahead Log library built on a fixed-size paged binary format with CRC32 checksums, sequence and timestamp range queries, automatic segment rotation with hooks, and O(1) sequence recovery.
 
 ```mermaid
 flowchart LR
@@ -19,7 +19,7 @@ flowchart LR
 
 ## Why Pintor?
 
-Most embedded Java storage projects either pull in large native/off-heap stacks or force you to hand-roll a custom append-only file. Pintor aims to be a small, readable, Apache 2.0 Java library with minimal dependencies (only SLF4J and Project Reactor) that you can inspect in an afternoon and embed directly in Java 17+ applications.
+Most embedded Java storage projects either pull in large native/off-heap stacks or force you to hand-roll a custom append-only file. Pintor aims to be a small, readable, Apache 2.0 Java library with minimal dependencies (only SLF4J and Project Reactor) that you can inspect in an afternoon and embed directly in Java 25+ applications.
 
 - **📄 Fixed-size paged binary format**: configurable 4KB, 8KB (default), 16KB, 32KB, or 64KB pages with 45-byte page headers and CRC32 integrity checks on both headers and entries.
 - **🧩 Payload-agnostic**: stores arbitrary `ByteBuffer` payloads (JSON, Protobuf, custom binary framing) with monotonic sequence numbers and millisecond timestamps.
@@ -34,7 +34,7 @@ Most embedded Java storage projects either pull in large native/off-heap stacks 
 
 | | Pintor | Chronicle Queue | MapDB | Apache BookKeeper | RocksDB WAL |
 |---|---|---|---|---|---|
-| Runtime / setup | Pure Java 17+ library | Pure Java (off-heap / Unsafe) | Pure Java library | Distributed cluster | JNI / C++ native lib |
+| Runtime / setup | Pure Java 25+ library | Pure Java (off-heap / Unsafe) | Pure Java library | Distributed cluster | JNI / C++ native lib |
 | Primary focus | Simple embedded WAL | Ultra-low-latency IPC queue | Embedded DB / collections | Replicated log service | Full LSM-tree KV store |
 | Point-in-time range queries | ✅ Sequence & timestamp | ⚠️ Sequential tailer | ❌ (KV-focused) | ⚠️ Entry-id based | ❌ (internal recovery) |
 | Configurable sync / group commit | 🗺️ [roadmap](ROADMAP.md#31-configurable-sync-policies--builder--config-api-) | ✅ | ✅ | ✅ | ✅ |
@@ -49,7 +49,7 @@ Pintor started as a fun, exploratory Java WAL implementation and is **actively e
 
 ### Prerequisites
 
-- Java 17+
+- Java 25 LTS (automatically provisioned by Gradle toolchain/daemon JVM if not installed locally)
 - Gradle (wrapper included)
 
 ### Build from source

@@ -30,26 +30,26 @@ publishing {
     }
 }
 
-// Enforce Java 17
+// Enforce Java 25 LTS
 java {
     toolchain {
-        languageVersion = JavaLanguageVersion.of(17)
+        languageVersion = JavaLanguageVersion.of(25)
     }
 }
 
-// Enforce Google Java Style
+// Enforce Google Java Style (1.36.1: latest 1.x compatible with Spotless + Java 25 LTS)
 spotless {
     java {
-        googleJavaFormat("1.28.0")
+        googleJavaFormat("1.36.1")
         removeUnusedImports()
         trimTrailingWhitespace()
         endWithNewline()
     }
 }
 
-// Configure Jacoco
+// Configure Jacoco (0.8.16: official Java 25-27 bytecode support)
 jacoco {
-    toolVersion = "0.8.11"
+    toolVersion = "0.8.16"
 }
 
 dependencies {

@@ -67,7 +67,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - Add `CONTRIBUTING.md` (and optionally `AGENTS.md`) documenting:
   - How to pick an item from `ROADMAP.md` and satisfy its acceptance criteria.
   - Exact local verification commands: `./gradlew spotlessApply check` (format + tests + JaCoCo ≥ 80%) and `./gradlew performanceTest`.
-  - Code conventions (Java 17, Google Java Format via Spotless, backward compatibility with `src/test/resources/v1-wal-files/`).
+  - Code conventions (Java 25 LTS, Google Java Format via Spotless, backward compatibility with `src/test/resources/v1-wal-files/`).
 - Add `.github/PULL_REQUEST_TEMPLATE.md` with a concise checklist (roadmap item reference, tests added, `spotlessCheck` + `check` passing, docs updated).
 - Review `.github/workflows/gradle.yml` to ensure `spotlessCheck` and `jacocoTestCoverageVerification` always gate PRs cleanly.
 
