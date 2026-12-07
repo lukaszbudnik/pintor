@@ -23,6 +23,11 @@ public class FileBasedWAL implements WriteAheadLog {
 
   // Page constants
   static final int ENTRY_HEADER_SIZE = 25; // 1+8+8+4+4 bytes
+  static final int ENTRY_DATA_LENGTH_OFFSET = 17; // 1B type + 8B sequence + 8B timestamp
+  private static final byte VALID_CONTINUATION_FLAGS_MASK =
+      WALPageHeader.FIRST_PART | WALPageHeader.MIDDLE_PART | WALPageHeader.LAST_PART;
+  // Cap deferred spanning pages in RAM while keeping FIRST_PART/MIDDLE_PART atomic with LAST_PART
+  private static final int MAX_PENDING_SPANNING_BYTES = 1024 * 1024; // 1MB
 
   // File constants
   private static final String WAL_FILE_PREFIX = "wal-";
@@ -47,8 +52,13 @@ public class FileBasedWAL implements WriteAheadLog {
   private long currentSequenceNumber = -1;
   private int currentFileIndex = 0;
   private RandomAccessFile currentFile;
+  private long currentFileLength = 0;
+  private boolean closed = false;
 
   // In-memory page management
+  // Full FIRST_PART / MIDDLE_PART / FIRST_PART|LAST_PART pages sealed in memory until their
+  // completing LAST_PART flushes, so disk never contains a dangling incomplete spanning entry.
+  private final List<byte[]> pendingPages = new ArrayList<>();
   private ByteBuffer currentPageBuffer;
   private long currentPageFirstSequence = -1;
   private long currentPageLastSequence = -1;
@@ -135,7 +145,7 @@ public class FileBasedWAL implements WriteAheadLog {
     recoverFromLastFile();
 
     // Open or create current file
-    openCurrentFile();
+    openCurrentFile(currentFileIndex);
   }
 
   private int extractFileIndex(String fileName) {
@@ -220,20 +230,34 @@ public class FileBasedWAL implements WriteAheadLog {
     }
   }
 
-  private void openCurrentFile() throws IOException {
-    Path currentFilePath =
-        walDirectory.resolve(WAL_FILE_PREFIX + currentFileIndex + WAL_FILE_SUFFIX);
-    walFiles.put(currentFileIndex, currentFilePath);
+  // Package-private hook to support deterministic rotation-open failure tests without reflection.
+  void openCurrentFile(int targetFileIndex) throws IOException {
+    Path targetFilePath = walDirectory.resolve(WAL_FILE_PREFIX + targetFileIndex + WAL_FILE_SUFFIX);
 
     if (currentFile != null) {
       logger.debug("Closing previous file before opening new one");
       currentFile.close();
+      currentFile = null;
+      currentFileLength = 0;
     }
 
-    boolean isNewFile = !Files.exists(currentFilePath);
-    currentFile = new RandomAccessFile(currentFilePath.toFile(), "rw");
-    long fileLength = currentFile.length();
-    currentFile.seek(fileLength); // Position at end for appending
+    boolean isNewFile = !Files.exists(targetFilePath);
+    RandomAccessFile opened = new RandomAccessFile(targetFilePath.toFile(), "rw");
+    try {
+      long fileLength = opened.length();
+      opened.seek(fileLength); // Position at end for appending
+      currentFile = opened;
+      currentFileLength = fileLength;
+      currentFileIndex = targetFileIndex;
+      walFiles.put(currentFileIndex, targetFilePath);
+    } catch (IOException e) {
+      try {
+        opened.close();
+      } catch (IOException closeEx) {
+        e.addSuppressed(closeEx);
+      }
+      throw e;
+    }
 
     if (isNewFile) {
       metrics.incrementFilesCreated();
@@ -241,17 +265,31 @@ public class FileBasedWAL implements WriteAheadLog {
 
     logger.debug(
         "Opened WAL file: {} (index={}, length={} bytes, isNew={})",
-        currentFilePath.getFileName(),
+        targetFilePath.getFileName(),
         currentFileIndex,
-        fileLength,
+        currentFileLength,
         isNewFile);
 
-    // Initialize new page buffer
-    initializeNewPage();
+    // Initialize or reuse clean page buffer
+    resetCurrentPageBuffer();
   }
 
   private void initializeNewPage() {
     currentPageBuffer = ByteBuffer.allocate(pageSize);
+    resetPageMetadata();
+  }
+
+  private void resetCurrentPageBuffer() {
+    if (currentPageBuffer == null) {
+      initializeNewPage();
+      return;
+    }
+    Arrays.fill(currentPageBuffer.array(), (byte) 0);
+    resetPageMetadata();
+  }
+
+  private void resetPageMetadata() {
+    currentPageBuffer.clear();
     currentPageBuffer.position(WALPageHeader.HEADER_SIZE); // Reserve space for header
     currentPageFirstSequence = -1;
     currentPageLastSequence = -1;
@@ -263,15 +301,70 @@ public class FileBasedWAL implements WriteAheadLog {
     logger.debug("Initialized new page buffer: available space={} bytes", pageDataSize);
   }
 
+  private void ensureActiveFileOpen() throws WALException {
+    if (closed) {
+      throw new WALException("WAL is closed");
+    }
+    if (currentFile == null) {
+      throw new WALException("WAL active file is not open");
+    }
+  }
+
+  private record PageStateSnapshot(
+      int pendingSize,
+      byte[] pageArray,
+      int position,
+      long firstSequence,
+      long lastSequence,
+      Instant firstTimestamp,
+      Instant lastTimestamp,
+      short entryCount,
+      byte continuationFlags) {}
+
+  private PageStateSnapshot snapshotPageState() {
+    return new PageStateSnapshot(
+        pendingPages.size(),
+        currentPageBuffer.array(),
+        currentPageBuffer.position(),
+        currentPageFirstSequence,
+        currentPageLastSequence,
+        currentPageFirstTimestamp,
+        currentPageLastTimestamp,
+        currentPageEntryCount,
+        currentPageContinuationFlags);
+  }
+
+  private void restorePageState(PageStateSnapshot snapshot) {
+    if (pendingPages.size() > snapshot.pendingSize()) {
+      pendingPages.subList(snapshot.pendingSize(), pendingPages.size()).clear();
+    }
+    byte[] array = snapshot.pageArray();
+    Arrays.fill(array, 0, WALPageHeader.HEADER_SIZE, (byte) 0);
+    int dirtyEnd = currentPageBuffer.array() == array ? currentPageBuffer.position() : pageSize;
+    Arrays.fill(array, snapshot.position(), dirtyEnd, (byte) 0);
+    currentPageBuffer = ByteBuffer.wrap(array);
+    currentPageBuffer.position(snapshot.position());
+    currentPageFirstSequence = snapshot.firstSequence();
+    currentPageLastSequence = snapshot.lastSequence();
+    currentPageFirstTimestamp = snapshot.firstTimestamp();
+    currentPageLastTimestamp = snapshot.lastTimestamp();
+    currentPageEntryCount = snapshot.entryCount();
+    currentPageContinuationFlags = snapshot.continuationFlags();
+  }
+
   @Override
   public WALEntry createAndAppend(ByteBuffer data) throws WALException {
     lock.writeLock().lock();
     try {
+      ensureActiveFileOpen();
       long nextSeq = currentSequenceNumber + 1;
       WALEntry entry = new WALEntry(nextSeq, Instant.now(), data);
 
-      writeEntry(entry);
+      boolean flushed = writeEntry(entry);
       currentSequenceNumber = nextSeq;
+      if (flushed) {
+        rotateIfNeeded();
+      }
 
       return entry;
     } catch (IOException | WALException e) {
@@ -285,17 +378,18 @@ public class FileBasedWAL implements WriteAheadLog {
 
   @Override
   public List<WALEntry> createAndAppendBatch(List<ByteBuffer> dataList) throws WALException {
-    if (dataList.isEmpty()) {
-      return new ArrayList<>();
-    }
-
-    logger.debug(
-        "Creating batch of {} entries, starting from seq={}",
-        dataList.size(),
-        currentSequenceNumber + 1);
-
     lock.writeLock().lock();
     try {
+      ensureActiveFileOpen();
+      if (dataList.isEmpty()) {
+        return new ArrayList<>();
+      }
+
+      logger.debug(
+          "Creating batch of {} entries, starting from seq={}",
+          dataList.size(),
+          currentSequenceNumber + 1);
+
       List<WALEntry> entries = new ArrayList<>(dataList.size());
       long nextSeq = currentSequenceNumber + 1;
       long batchStartSeq = nextSeq;
@@ -304,10 +398,12 @@ public class FileBasedWAL implements WriteAheadLog {
       for (ByteBuffer data : dataList) {
         WALEntry entry = new WALEntry(nextSeq++, Instant.now(), data);
         entries.add(entry);
-        writeEntry(entry);
+        boolean flushed = writeEntry(entry);
+        currentSequenceNumber = entry.getSequenceNumber();
+        if (flushed) {
+          rotateIfNeeded();
+        }
       }
-
-      currentSequenceNumber = nextSeq - 1;
 
       logger.debug(
           "Batch completed: {} entries written (seq={}-{})",
@@ -336,15 +432,17 @@ public class FileBasedWAL implements WriteAheadLog {
    * <ul>
    *   <li>If entry fits in current page: write directly to current page
    *   <li>If entry fits in single page but not current: flush current page, write to new page
-   *   <li>If entry needs spanning and current page has >= 25 bytes: use current page for first part
-   *   <li>If entry needs spanning and current page has < 25 bytes: flush first, then span
+   *   <li>If entry needs spanning: pack {@code FIRST_PART} into the current page (guaranteed to
+   *       have {@code >= 25} bytes free because flushes reset whenever remaining space drops below
+   *       {@link #ENTRY_HEADER_SIZE}) and span across subsequent pages
    * </ul>
    *
    * @param entry the WAL entry to write
+   * @return {@code true} if buffered pages were flushed to disk
    * @throws IOException if I/O error occurs during writing
    * @throws WALException if WAL-specific error occurs
    */
-  private void writeEntry(WALEntry entry) throws IOException, WALException {
+  private boolean writeEntry(WALEntry entry) throws IOException, WALException {
     byte[] serializedEntry = serializeEntry(entry);
     int entrySize = serializedEntry.length;
 
@@ -354,40 +452,22 @@ public class FileBasedWAL implements WriteAheadLog {
         entrySize,
         currentPageBuffer.remaining());
 
+    boolean flushed;
     // Check if entry fits in current page
     if (currentPageBuffer.remaining() >= entrySize) {
       // Entry fits in current page - simple case
-      writeEntryToCurrentPage(entry, serializedEntry);
+      flushed = writeEntryToCurrentPage(entry, serializedEntry);
     } else if (entrySize <= pageDataSize) {
-      // Entry doesn't fit in current page but fits in a single page
-      // Flush current page and write to new page
-      if (currentPageBuffer.position() > WALPageHeader.HEADER_SIZE) {
-        logger.debug("Flushing current page to make room for entry that fits in single page");
-        flushCurrentPage();
-        initializeNewPage();
-      }
-      writeEntryToCurrentPage(entry, serializedEntry);
+      // Entry doesn't fit in current page (so current page is non-empty) but fits in a single page:
+      // flush current page (which resets buffer) and write to new page
+      logger.debug("Flushing current page to make room for entry that fits in single page");
+      flushCurrentPage();
+      flushed = writeEntryToCurrentPage(entry, serializedEntry);
     } else {
-      // Entry is too large for a single page - needs spanning
-      // Check if we can use current page for first part
-      if (currentPageBuffer.remaining() >= ENTRY_HEADER_SIZE) {
-        // Use current page for first part - optimization to utilize available space
-        logger.debug(
-            "Using current page for spanning entry first part: available={} bytes",
-            currentPageBuffer.remaining());
-        writeSpanningEntry(entry, serializedEntry);
-      } else {
-        // Not enough space even for header, flush first
-        if (currentPageBuffer.position() > WALPageHeader.HEADER_SIZE) {
-          logger.debug(
-              "Insufficient space for entry header ({} < {}), flushing current page",
-              currentPageBuffer.remaining(),
-              ENTRY_HEADER_SIZE);
-          flushCurrentPage();
-          initializeNewPage();
-        }
-        writeSpanningEntry(entry, serializedEntry);
-      }
+      // Entry is too large for a single page - needs spanning.
+      // Because writeEntryToCurrentPage() and writeSpanningEntry() always flush when remaining
+      // drops below ENTRY_HEADER_SIZE, currentPageBuffer always has >= ENTRY_HEADER_SIZE free.
+      flushed = writeSpanningEntry(entry, serializedEntry);
     }
 
     logger.debug("Entry written: seq={}, totalSize={} bytes", entry.getSequenceNumber(), entrySize);
@@ -395,11 +475,14 @@ public class FileBasedWAL implements WriteAheadLog {
     // Update metrics
     metrics.incrementEntriesWritten();
     metrics.incrementBytesWritten(entrySize);
+    return flushed;
   }
 
   /** Write entry that fits in current page. */
-  private void writeEntryToCurrentPage(WALEntry entry, byte[] serializedEntry)
-      throws IOException, WALException {
+  private boolean writeEntryToCurrentPage(WALEntry entry, byte[] serializedEntry)
+      throws IOException {
+    PageStateSnapshot snapshot = snapshotPageState();
+
     // Add entry to page buffer
     currentPageBuffer.put(serializedEntry);
 
@@ -419,156 +502,122 @@ public class FileBasedWAL implements WriteAheadLog {
           "Page full, flushing current page (entries={}, remaining={} bytes)",
           currentPageEntryCount,
           currentPageBuffer.remaining());
-      flushCurrentPage();
-      initializeNewPage();
+      try {
+        return flushBufferedPagesToDisk();
+      } catch (IOException | RuntimeException e) {
+        // Disk write/sync failed and was rolled back; undo ONLY this in-flight entry so
+        // previously-accepted buffered entries survive intact.
+        restorePageState(snapshot);
+        throw e;
+      }
     }
+    return false;
   }
 
   /**
-   * Write entry that spans multiple pages, handling non-empty pages correctly.
+   * Write an entry that spans multiple pages, packing into any available space (>= 25 bytes) on the
+   * current page without prematurely flushing complete entries or prior {@code LAST_PART} tails.
    *
-   * <p>This method has been optimized to handle pages that already contain complete entries. Unlike
-   * the previous implementation that assumed a clean page, this version:
-   *
-   * <ul>
-   *   <li>Preserves existing page metadata (first sequence, timestamps, entry count)
-   *   <li>Correctly combines continuation flags when page has LAST_PART from previous entry
-   *   <li>Handles mixed pages with both complete entries and spanning entry parts
-   *   <li>Uses bitwise OR to combine flags: LAST_PART | FIRST_PART = 5
-   * </ul>
-   *
-   * <p>Flag combination behavior:
+   * <p>Page layout invariants:
    *
    * <ul>
-   *   <li>FIRST_PART (1): First part of spanning entry
-   *   <li>MIDDLE_PART (2): Middle part of spanning entry
-   *   <li>LAST_PART (4): Last part of spanning entry
-   *   <li>FIRST_PART | LAST_PART (5): Page contains both last part of one entry and first part of
-   *       another
+   *   <li>{@code FIRST_PART} (1): optional complete entries followed by the start of a spanning
+   *       entry (fills to page end; sealed into {@link #pendingPages} until {@code LAST_PART}
+   *       flushes).
+   *   <li>{@code MIDDLE_PART} (2): full-page continuation slice (sealed into {@link #pendingPages}
+   *       until {@code LAST_PART} flushes).
+   *   <li>{@code LAST_PART} (4): final continuation slice; stays buffered with {@link
+   *       #pendingPages} while {@code >= 25} bytes remain, pending bytes stay below {@link
+   *       #MAX_PENDING_SPANNING_BYTES}, and the segment stays below {@code maxFileSize}, allowing
+   *       subsequent complete entries or the next spanning entry's {@code FIRST_PART} to pack into
+   *       the same page.
+   *   <li>{@code FIRST_PART | LAST_PART} (5): page carries the {@code LAST_PART} of a previous
+   *       spanning entry, optional complete entries, and the {@code FIRST_PART} of a new spanning
+   *       entry (sealed into {@link #pendingPages} so spanning entries never cross files or leave
+   *       dangling prefixes on disk).
    * </ul>
    *
    * @param entry the WAL entry to write across multiple pages
    * @param serializedEntry the serialized byte array of the entry
+   * @return {@code true} if buffered pages were flushed to disk
    * @throws IOException if I/O error occurs during writing
-   * @throws WALException if WAL-specific error occurs
    */
-  private void writeSpanningEntry(WALEntry entry, byte[] serializedEntry)
-      throws IOException, WALException {
+  private boolean writeSpanningEntry(WALEntry entry, byte[] serializedEntry) throws IOException {
     logger.debug(
         "Writing spanning entry: seq={}, totalSize={} bytes",
         entry.getSequenceNumber(),
         serializedEntry.length);
 
-    int bytesWritten = 0;
-    int totalBytes = serializedEntry.length;
-    boolean isFirstPart = true;
+    PageStateSnapshot snapshot = snapshotPageState();
 
-    while (bytesWritten < totalBytes) {
-      // Check if current page already has complete entries
-      // If so, we need to flush them first before writing spanning entry data
-      // This ensures pages don't mix complete entries with spanning entry data
-      boolean pageHasCompleteEntries =
-          (currentPageFirstSequence != -1
-              && currentPageContinuationFlags == WALPageHeader.NO_CONTINUATION);
+    try {
+      int bytesWritten = 0;
+      int totalBytes = serializedEntry.length;
+      boolean isFirstPart = true;
 
-      if (isFirstPart && pageHasCompleteEntries) {
-        // Flush complete entries first, then start spanning entry on new page
-        logger.debug(
-            "Flushing page with complete entries before starting spanning entry: entries={}, seq={}-{}",
-            currentPageEntryCount,
-            currentPageFirstSequence,
-            currentPageLastSequence);
-        flushCurrentPage();
-        initializeNewPage();
+      while (bytesWritten < totalBytes) {
+        int availableSpace = currentPageBuffer.remaining();
+        int bytesToWrite = Math.min(availableSpace, totalBytes - bytesWritten);
+
+        // Write data chunk to current page
+        currentPageBuffer.put(serializedEntry, bytesWritten, bytesToWrite);
+        bytesWritten += bytesToWrite;
+
+        // Update page metadata preserving any earlier entries already in this page
+        if (currentPageFirstSequence == -1) {
+          currentPageFirstSequence = entry.getSequenceNumber();
+          currentPageFirstTimestamp = entry.getTimestamp();
+        }
+        currentPageLastSequence = entry.getSequenceNumber();
+        currentPageLastTimestamp = entry.getTimestamp();
+
+        if (isFirstPart) {
+          isFirstPart = false;
+          currentPageEntryCount++;
+          currentPageContinuationFlags =
+              (byte) (currentPageContinuationFlags | WALPageHeader.FIRST_PART);
+          // Seal into pendingPages rather than writing to disk ahead of LAST_PART
+          sealCurrentPageToPending();
+        } else if (bytesWritten < totalBytes) {
+          currentPageContinuationFlags =
+              (byte) (currentPageContinuationFlags | WALPageHeader.MIDDLE_PART);
+          sealCurrentPageToPending();
+        } else {
+          currentPageContinuationFlags =
+              (byte) (currentPageContinuationFlags | WALPageHeader.LAST_PART);
+          // Keep LAST_PART (plus its pending prefix pages) buffered for space packing unless
+          // remaining space < ENTRY_HEADER_SIZE, pending pages reach MAX_PENDING_SPANNING_BYTES, or
+          // flushing reaches maxFileSize (preventing chained spanning entries from deferring
+          // rotation indefinitely).
+          long pendingBytes = (long) pendingPages.size() * pageSize;
+          if (currentPageBuffer.remaining() < ENTRY_HEADER_SIZE
+              || currentFileLength + pendingBytes + pageSize >= maxFileSize
+              || pendingBytes >= MAX_PENDING_SPANNING_BYTES) {
+            return flushBufferedPagesToDisk();
+          }
+        }
       }
-
-      // Calculate available space
-      int availableSpace = currentPageBuffer.remaining();
-      int bytesToWrite = Math.min(availableSpace, totalBytes - bytesWritten);
-
-      // Write data chunk to current page
-      currentPageBuffer.put(serializedEntry, bytesWritten, bytesToWrite);
-      bytesWritten += bytesToWrite;
-
-      // Update page metadata for spanning entry
-      if (currentPageFirstSequence == -1) {
-        currentPageFirstSequence = entry.getSequenceNumber();
-        currentPageFirstTimestamp = entry.getTimestamp();
-      }
-      currentPageLastSequence = entry.getSequenceNumber();
-      currentPageLastTimestamp = entry.getTimestamp();
-
-      // Determine continuation flags and entry count
-      byte newContinuationFlags;
-      if (isFirstPart) {
-        // First part of spanning entry
-        newContinuationFlags =
-            (bytesWritten >= totalBytes) ? WALPageHeader.NO_CONTINUATION : WALPageHeader.FIRST_PART;
-        currentPageEntryCount = 1;
-        isFirstPart = false;
-      } else if (bytesWritten >= totalBytes) {
-        // Last part of spanning entry
-        newContinuationFlags = WALPageHeader.LAST_PART;
-        currentPageEntryCount = 0; // Continuation pages don't count entries
-      } else {
-        // Middle part of spanning entry
-        newContinuationFlags = WALPageHeader.MIDDLE_PART;
-        currentPageEntryCount = 0; // Continuation pages don't count entries
-      }
-
-      // Update current page continuation flags to track what flags this page has
-      // This is used for combining flags when multiple spanning parts are on the same page
-      currentPageContinuationFlags = (byte) (currentPageContinuationFlags | newContinuationFlags);
-
-      // Flush current page with appropriate continuation flags
-      // The flushCurrentPageWithFlags method will use the combined flags
-      flushCurrentPageWithFlags(newContinuationFlags);
-
-      // Start new page if more data to write
-      if (bytesWritten < totalBytes) {
-        initializeNewPage();
-      }
+      return false;
+    } catch (IOException | RuntimeException e) {
+      // Undo ONLY this spanning entry's mutations so previously-accepted buffered entries survive.
+      restorePageState(snapshot);
+      throw e;
     }
-  }
-
-  /** Flush current page buffer to disk with proper header. */
-  private void flushCurrentPage() throws IOException, WALException {
-    flushCurrentPageWithFlags(WALPageHeader.NO_CONTINUATION);
   }
 
   /**
-   * Flush current page buffer to disk with specified continuation flags.
-   *
-   * <p>This method implements flag combination logic using bitwise OR operations to handle
-   * scenarios where a page contains multiple spanning entry parts. For example, when a page ends
-   * with the last part of one spanning entry (LAST_PART) and begins with the first part of another
-   * spanning entry (FIRST_PART), the combined flags become LAST_PART | FIRST_PART = 5.
-   *
-   * <p>Flag combination examples:
-   *
-   * <ul>
-   *   <li>Page with only complete entries: flags = 0 (NO_CONTINUATION)
-   *   <li>Page with first part of spanning entry: flags = 1 (FIRST_PART)
-   *   <li>Page with last part of spanning entry: flags = 4 (LAST_PART)
-   *   <li>Page with both last and first parts: flags = 5 (LAST_PART | FIRST_PART)
-   * </ul>
-   *
-   * @param continuationFlags the continuation flags for the current write operation
-   * @throws IOException if I/O error occurs during flushing
-   * @throws WALException if WAL-specific error occurs
+   * Stamp the 45-byte page header onto {@link #currentPageBuffer}, append it to {@link
+   * #pendingPages}, and initialize a fresh page buffer without writing partial spanning pages to
+   * disk.
    */
-  private void flushCurrentPageWithFlags(byte continuationFlags) throws IOException, WALException {
-    if (currentPageBuffer == null || currentPageBuffer.position() <= WALPageHeader.HEADER_SIZE) {
-      logger.debug("No data to flush in current page");
-      return; // No data to flush
-    }
+  private void sealCurrentPageToPending() {
+    byte[] pageBytes = stampCurrentPageHeader();
+    pendingPages.add(pageBytes);
+    initializeNewPage();
+  }
 
-    // Combine flags with existing page flags using bitwise OR
-    // This handles the case where a page has LAST_PART from a previous spanning entry
-    // and we're adding FIRST_PART from a new spanning entry
-    byte combinedFlags = (byte) (currentPageContinuationFlags | continuationFlags);
-
-    // Create page header
+  private byte[] stampCurrentPageHeader() {
+    byte flags = currentPageContinuationFlags;
     Instant firstTs = currentPageFirstTimestamp != null ? currentPageFirstTimestamp : Instant.now();
     Instant lastTs = currentPageLastTimestamp != null ? currentPageLastTimestamp : firstTs;
 
@@ -579,51 +628,156 @@ public class FileBasedWAL implements WriteAheadLog {
             firstTs,
             lastTs,
             currentPageEntryCount,
-            combinedFlags,
+            flags,
             pageSizeKB);
 
-    logger.debug(
-        "Flushing page to disk: seq={}-{}, entries={}, dataSize={} bytes, flags={} (current={}, new={}, combined={})",
-        currentPageFirstSequence,
-        currentPageLastSequence,
-        currentPageEntryCount,
-        currentPageBuffer.position() - WALPageHeader.HEADER_SIZE,
-        combinedFlags,
-        currentPageContinuationFlags,
-        continuationFlags,
-        combinedFlags);
-
-    // Write header at beginning of buffer
     byte[] headerBytes = header.serialize();
-    System.arraycopy(headerBytes, 0, currentPageBuffer.array(), 0, headerBytes.length);
+    byte[] pageBytes = currentPageBuffer.array();
+    System.arraycopy(headerBytes, 0, pageBytes, 0, headerBytes.length);
+    return pageBytes;
+  }
 
-    // Write full page to disk
-    long filePositionBefore = currentFile.getFilePointer();
-    currentFile.write(currentPageBuffer.array());
-    currentFile.getFD().sync();
-    long filePositionAfter = currentFile.getFilePointer();
+  /**
+   * Flush any sealed {@link #pendingPages} followed by {@link #currentPageBuffer} to disk via
+   * non-interruptible {@link RandomAccessFile#write(byte[], int, int)} + fsync (rolling back
+   * partial disk writes on {@link IOException} while preserving previously-accepted buffered pages
+   * in RAM), reset to a clean page buffer immediately after fsync, and trigger file rotation when
+   * eligible.
+   *
+   * @return {@code true} if buffered pages were flushed and fsynced to disk
+   */
+  private boolean flushCurrentPage() throws IOException, WALException {
+    boolean flushed = flushBufferedPagesToDisk();
+    if (flushed) {
+      rotateIfNeeded();
+    }
+    return flushed;
+  }
 
-    logger.debug(
-        "Page written to disk: filePos={}-{}, fileSize={} bytes",
-        filePositionBefore,
-        filePositionAfter,
-        currentFile.length());
+  private void rotateIfNeeded() throws IOException, WALException {
+    if (currentFileLength >= maxFileSize) {
+      logger.debug(
+          "File size limit reached: {} >= {}, triggering rotation", currentFileLength, maxFileSize);
+      rotateFile();
+    }
+  }
 
-    // Update metrics
-    metrics.incrementPagesWritten();
+  private boolean flushBufferedPagesToDisk() throws IOException {
+    boolean hasCurrentData =
+        currentPageBuffer != null && currentPageBuffer.position() > WALPageHeader.HEADER_SIZE;
+    if (pendingPages.isEmpty() && !hasCurrentData) {
+      logger.debug("No data to flush in current page");
+      return false; // No data to flush
+    }
 
-    // Check if we need to rotate file (only if not in middle of spanning entry)
-    if (combinedFlags == WALPageHeader.NO_CONTINUATION
-        || combinedFlags == WALPageHeader.LAST_PART
-        || combinedFlags == (WALPageHeader.FIRST_PART | WALPageHeader.LAST_PART)) {
-      if (currentFile.length() >= maxFileSize) {
-        logger.debug(
-            "File size limit reached: {} >= {}, triggering rotation",
-            currentFile.length(),
-            maxFileSize);
-        rotateFile();
+    byte lastFlags = currentPageContinuationFlags;
+    if (!hasCurrentData) {
+      throw new IllegalStateException(
+          "flushCurrentPage() called with pending spanning pages but no current page data");
+    }
+    if ((lastFlags & (WALPageHeader.FIRST_PART | WALPageHeader.MIDDLE_PART)) != 0) {
+      throw new IllegalStateException(
+          "flushCurrentPage() called with open spanning flags: " + lastFlags);
+    }
+    if (!pendingPages.isEmpty() && (lastFlags & WALPageHeader.LAST_PART) == 0) {
+      throw new IllegalStateException(
+          "flushCurrentPage() called with pending spanning pages without LAST_PART flag: "
+              + lastFlags);
+    }
+    if (currentFile == null) {
+      throw new IOException("WAL file is not open");
+    }
+
+    byte[] currentBytes = stampCurrentPageHeader();
+    int pagesToWrite = pendingPages.size() + 1;
+    long totalBytes = (long) pagesToWrite * pageSize;
+    ByteBuffer[] buffers = new ByteBuffer[pagesToWrite];
+    int idx = 0;
+    for (byte[] pendingPage : pendingPages) {
+      buffers[idx++] = ByteBuffer.wrap(pendingPage);
+    }
+    buffers[idx] = ByteBuffer.wrap(currentBytes);
+
+    long filePositionBefore = currentFileLength;
+    try {
+      writePagesToCurrentFile(buffers, totalBytes);
+      syncCurrentFile();
+    } catch (IOException e) {
+      // Roll back partial disk writes so no dangling spanning prefix persists on disk, while
+      // leaving pendingPages and currentPageBuffer intact so previously-accepted entries survive
+      // transient I/O errors and can be retried cleanly.
+      try {
+        currentFile.setLength(filePositionBefore);
+        currentFile.seek(filePositionBefore);
+      } catch (IOException rollbackEx) {
+        e.addSuppressed(rollbackEx);
+      }
+      currentFileLength = filePositionBefore;
+      throw e;
+    }
+
+    // Pages are durably synced on disk: commit state and reset buffer (reusing backing array)
+    // BEFORE any file rotation so a rotation failure can never leave already-flushed pages in
+    // currentPageBuffer.
+    pendingPages.clear();
+    currentFileLength = filePositionBefore + totalBytes;
+    metrics.incrementPagesWritten(pagesToWrite);
+    resetCurrentPageBuffer();
+
+    if (logger.isDebugEnabled()) {
+      logger.debug(
+          "Flushed {} page(s) to disk: filePos={}-{}, fileSize={} bytes, lastFlags={}",
+          pagesToWrite,
+          filePositionBefore,
+          currentFileLength,
+          currentFileLength,
+          lastFlags);
+    }
+    return true;
+  }
+
+  // Package-private I/O hooks to support deterministic failure-injection tests without reflection.
+  // Uses non-interruptible RandomAccessFile.write(...) instead of FileChannel so an interrupted
+  // caller never triggers ClosedByInterruptException and poisons the shared FD, while issuing a
+  // single contiguous write for multi-page spanning flushes so concurrent readers never observe
+  // a partial FIRST_PART prefix mid-flush.
+  void writePagesToCurrentFile(ByteBuffer[] buffers, long totalBytes) throws IOException {
+    if (buffers.length == 1) {
+      ByteBuffer buf = buffers[0];
+      int len = buf.remaining();
+      if (len > 0) {
+        currentFile.write(buf.array(), buf.arrayOffset() + buf.position(), len);
+        buf.position(buf.limit());
+      }
+      return;
+    }
+
+    if (totalBytes <= Integer.MAX_VALUE - 8) {
+      byte[] batch = new byte[(int) totalBytes];
+      int offset = 0;
+      for (ByteBuffer buf : buffers) {
+        int len = buf.remaining();
+        if (len > 0) {
+          System.arraycopy(buf.array(), buf.arrayOffset() + buf.position(), batch, offset, len);
+          buf.position(buf.limit());
+          offset += len;
+        }
+      }
+      currentFile.write(batch, 0, offset);
+      return;
+    }
+
+    for (ByteBuffer buf : buffers) {
+      int len = buf.remaining();
+      if (len > 0) {
+        currentFile.write(buf.array(), buf.arrayOffset() + buf.position(), len);
+        buf.position(buf.limit());
       }
     }
+  }
+
+  void syncCurrentFile() throws IOException {
+    currentFile.getFD().sync();
   }
 
   /** Serialize WAL entry to binary format. */
@@ -658,19 +812,23 @@ public class FileBasedWAL implements WriteAheadLog {
     return buffer.array();
   }
 
-  private void rotateFile() throws IOException, WALException {
-    logger.info("Rotating WAL file from index {} to {}", currentFileIndex, currentFileIndex + 1);
+  void rotateFile() throws IOException, WALException {
+    int nextFileIndex = currentFileIndex + 1;
+    logger.info("Rotating WAL file from index {} to {}", currentFileIndex, nextFileIndex);
 
-    // Get metadata from current file before closing it
+    // Get metadata from current file before closing it (already fsynced by
+    // flushBufferedPagesToDisk)
     Path currentFilePath = walFiles.get(currentFileIndex);
     FileMetadata metadata = null;
     if (rotationCallback != null && currentFilePath != null && currentFile != null) {
-      // Sync the file first to ensure all data is written
-      currentFile.getFD().sync();
       metadata = getFileMetadata(currentFilePath);
     }
 
-    currentFile.close();
+    if (currentFile != null) {
+      currentFile.close();
+      currentFile = null;
+      currentFileLength = 0;
+    }
 
     // Call rotation callback with file metadata
     if (rotationCallback != null && metadata != null) {
@@ -687,8 +845,7 @@ public class FileBasedWAL implements WriteAheadLog {
       }
     }
 
-    currentFileIndex++;
-    openCurrentFile();
+    openCurrentFile(nextFileIndex);
 
     logger.debug(
         "File rotation completed: new file index={}, total files={}",
@@ -743,18 +900,20 @@ public class FileBasedWAL implements WriteAheadLog {
   public void sync() throws WALException {
     lock.writeLock().lock();
     try {
-      if (currentFile != null) {
-        // Flush current page buffer to disk
-        flushCurrentPage();
-        initializeNewPage(); // Start fresh page after sync
-
-        currentFile.getFD().sync();
-        logger.debug("WAL synced to disk");
-      }
+      ensureActiveFileOpen();
+      syncOpenFile();
+      logger.debug("WAL synced to disk");
     } catch (IOException e) {
       throw new WALException("Failed to sync WAL", e);
     } finally {
       lock.writeLock().unlock();
+    }
+  }
+
+  private void syncOpenFile() throws IOException, WALException {
+    // flushCurrentPage() already fsyncs when buffered pages exist; only fsync explicitly when empty
+    if (!flushCurrentPage()) {
+      syncCurrentFile();
     }
   }
 
@@ -923,24 +1082,121 @@ public class FileBasedWAL implements WriteAheadLog {
     }
   }
 
+  /** Tracks active spanning-entry reassembly state across consecutive pages of one WAL segment. */
+  private static final class SpanningReadState {
+    private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
+
+    private boolean active;
+    private long expectedTotalBytes;
+    private long bytesConsumed;
+    private byte[] buffer;
+    // Tracks the firstSequence of the immediately preceding completed LAST_PART page to safely
+    // skip legacy released v1.1.0 duplicate stale LAST_PART pages without masking true corruption.
+    private long lastCompletedSequence = -1;
+
+    boolean isActive() {
+      return active;
+    }
+
+    boolean isCapturing() {
+      return buffer != null;
+    }
+
+    void clearLastCompleted() {
+      lastCompletedSequence = -1;
+    }
+
+    boolean isLegacyV110DuplicateLastPart(WALPageHeader header) {
+      return !active
+          && header.getContinuationFlags() == WALPageHeader.LAST_PART
+          && lastCompletedSequence != -1
+          && header.getFirstSequence() == lastCompletedSequence;
+    }
+
+    void start(
+        long totalEntrySize,
+        int chunkLen,
+        boolean capture,
+        byte[] pageData,
+        int pos,
+        long maxRemainingPayloadBytes)
+        throws WALException {
+      if (totalEntrySize > MAX_ARRAY_SIZE) {
+        throw new WALException("invalid spanning entry size " + totalEntrySize);
+      }
+      this.active = true;
+      this.expectedTotalBytes = totalEntrySize;
+      this.bytesConsumed = chunkLen;
+      this.lastCompletedSequence = -1;
+      if (capture && totalEntrySize <= maxRemainingPayloadBytes) {
+        this.buffer = new byte[(int) totalEntrySize];
+        System.arraycopy(pageData, pos, this.buffer, 0, chunkLen);
+      } else {
+        this.buffer = null;
+      }
+    }
+
+    void advanceMiddle(int dataSize) throws WALException {
+      if (!active) {
+        throw new WALException("MIDDLE_PART without active FIRST_PART");
+      }
+      bytesConsumed += dataSize;
+      if (bytesConsumed >= expectedTotalBytes) {
+        throw new WALException("MIDDLE_PART exceeds expected spanning entry size");
+      }
+    }
+
+    void appendMiddleBytes(byte[] pageData, int dataSize) {
+      if (buffer != null) {
+        System.arraycopy(pageData, 0, buffer, (int) (bytesConsumed - dataSize), dataSize);
+      }
+    }
+
+    int computeLastPartLength(int dataSize) throws WALException {
+      if (!active) {
+        throw new WALException("LAST_PART without active FIRST_PART");
+      }
+      long remaining = expectedTotalBytes - bytesConsumed;
+      if (remaining <= 0 || remaining > dataSize) {
+        throw new WALException("invalid LAST_PART length " + remaining);
+      }
+      return (int) remaining;
+    }
+
+    WALEntry finishLastPart(byte[] pageData, int lastPartLen, long completedSequence)
+        throws WALException {
+      WALEntry entry = null;
+      if (buffer != null) {
+        System.arraycopy(pageData, 0, buffer, (int) bytesConsumed, lastPartLen);
+        entry = WALEntry.deserializeOwned(buffer);
+      }
+      resetAfterLastPart(completedSequence);
+      return entry;
+    }
+
+    void resetAfterLastPart(long completedSequence) {
+      this.active = false;
+      this.expectedTotalBytes = 0;
+      this.bytesConsumed = 0;
+      this.buffer = null;
+      this.lastCompletedSequence = completedSequence;
+    }
+  }
+
   /**
-   * Emits entries from a WAL file, handling spanning entries across multiple pages.
+   * Emits entries from a WAL file, supporting complete entries, spanning entries, mixed pages
+   * (complete entries + {@code FIRST_PART} or {@code LAST_PART} + complete entries), and combined
+   * {@code FIRST_PART | LAST_PART} pages while remaining backward-compatible with format v1 files
+   * produced by both Pintor 1.0.0 and released 1.1.0.
    *
-   * <p>This method correctly handles the page space optimization where pages can contain combined
-   * continuation flags (FIRST_PART | LAST_PART = 5). The logic works because:
+   * <p>Each non-{@code MIDDLE_PART} page is parsed in strict region order:
    *
-   * <p>1. isFirstPart() uses bitwise AND: (flags & FIRST_PART) != 0 - For combined flags (5): 5 & 1
-   * = 1 ≠ 0 → true 2. isLastPart() uses bitwise AND: (flags & LAST_PART) != 0 - For combined flags
-   * (5): 5 & 4 = 4 ≠ 0 → true
-   *
-   * <p>When a page has combined flags (FIRST_PART | LAST_PART): - isLastPart() triggers first,
-   * completing the previous spanning entry - isFirstPart() triggers second, starting accumulation
-   * of the new spanning entry - Both conditions can be true simultaneously, handling the transition
-   * correctly
-   *
-   * <p>This ensures backward compatibility with files created by version 1.0.0 (which never use
-   * combined flags) while supporting the version 1.1.0 optimization that utilizes available page
-   * space.
+   * <ol>
+   *   <li>{@code LAST_PART} tail (exact remaining bytes from the active spanning entry's header
+   *       length)
+   *   <li>Zero or more complete entries
+   *   <li>Optional trailing {@code FIRST_PART} slice extending to the end of the page
+   * </ol>
    */
   private <T extends Comparable<T>> void emitEntriesFromFile(
       FluxSink<WALEntry> sink, Path walFile, RangeQuery<T> query) throws IOException, WALException {
@@ -952,63 +1208,103 @@ public class FileBasedWAL implements WriteAheadLog {
 
     try (RandomAccessFile file = new RandomAccessFile(walFile.toFile(), "r")) {
       long fileSize = file.length();
-
-      ByteArrayOutputStream spanningEntryData = null;
+      SpanningReadState spanning = new SpanningReadState();
+      byte[] headerData = new byte[WALPageHeader.HEADER_SIZE];
+      byte[] pageScratch = null;
+      long filePos = 0;
 
       for (long offset = 0; offset + WALPageHeader.HEADER_SIZE <= fileSize; offset += pageSize) {
         if (sink.isCancelled()) break;
 
-        file.seek(offset);
-        byte[] headerData = new byte[WALPageHeader.HEADER_SIZE];
+        if (filePos != offset) {
+          file.seek(offset);
+        }
         file.readFully(headerData);
+        filePos = offset + WALPageHeader.HEADER_SIZE;
 
         try {
           WALPageHeader header = WALPageHeader.deserialize(headerData);
           metrics.incrementPagesScanned();
 
+          byte flags = header.getContinuationFlags();
+          if ((flags & ~VALID_CONTINUATION_FLAGS_MASK) != 0) {
+            throw new WALException("invalid continuation flags " + flags);
+          }
+
           long pageEnd = Math.min(offset + pageSize, fileSize);
-          long dataSize = pageEnd - offset - WALPageHeader.HEADER_SIZE;
+          int dataSize = (int) (pageEnd - offset - WALPageHeader.HEADER_SIZE);
 
-          if (header.isSpanningRecord()) {
-            if (header.isFirstPart()) {
-              spanningEntryData = new ByteArrayOutputStream();
+          if (header.isMiddlePart()) {
+            if (flags != WALPageHeader.MIDDLE_PART) {
+              throw new WALException("invalid continuation flags " + flags);
             }
-
-            if (spanningEntryData != null) {
-              byte[] pageData = new byte[(int) dataSize];
-              file.seek(offset + WALPageHeader.HEADER_SIZE);
-              file.readFully(pageData);
-              spanningEntryData.write(pageData);
-              metrics.incrementPagesRead();
-
-              if (header.isLastPart()) {
-                byte[] completeEntryData = spanningEntryData.toByteArray();
-                try {
-                  WALEntry entry = WALEntry.deserialize(completeEntryData);
-
-                  if (query.entryInRange(entry)) {
-                    sink.next(entry);
-                    metrics.incrementEntriesRead();
-                  }
-                } catch (WALException e) {
-                  sink.error(new WALException("Corrupted page at offset " + offset, e));
-                  return;
-                }
-
-                spanningEntryData = null;
-              }
+            spanning.advanceMiddle(dataSize);
+            if (spanning.isCapturing()) {
+              pageScratch = readPageData(file, pageScratch, dataSize);
+              filePos += dataSize;
+              spanning.appendMiddleBytes(pageScratch, dataSize);
             }
+            continue;
+          }
+
+          if (spanning.isActive() && !header.isLastPart()) {
+            throw new WALException("expected continuation page for active spanning entry");
+          }
+
+          // Backward compatibility: released Pintor 1.1.0 wrote a duplicate stale LAST_PART page
+          // right after a completed LAST_PART page when the buffer was not reset before sync/close.
+          if (spanning.isLegacyV110DuplicateLastPart(header)) {
+            logger.warn(
+                "Skipping legacy v1.1.0 duplicate LAST_PART page at offset {} (seq={}-{})",
+                offset,
+                header.getFirstSequence(),
+                header.getLastSequence());
+            spanning.clearLastCompleted();
+            continue;
+          }
+
+          boolean headerOverlaps = query.headerOverlapsRange(header);
+
+          // Skip disk I/O on out-of-range pure LAST_PART pages when spanning entry is not captured
+          if (flags == WALPageHeader.LAST_PART && !headerOverlaps && !spanning.isCapturing()) {
+            spanning.computeLastPartLength(dataSize);
+            spanning.resetAfterLastPart(header.getFirstSequence());
+            continue;
+          }
+
+          if (!header.isSpanningRecord() && !headerOverlaps) {
+            spanning.clearLastCompleted();
+            continue;
+          }
+
+          pageScratch = readPageData(file, pageScratch, dataSize);
+          filePos += dataSize;
+          int pos = 0;
+
+          if (header.isLastPart()) {
+            int lastPartLen = spanning.computeLastPartLength(dataSize);
+            WALEntry entry =
+                spanning.finishLastPart(pageScratch, lastPartLen, header.getFirstSequence());
+            if (entry != null && query.entryInRange(entry)) {
+              sink.next(entry);
+              metrics.incrementEntriesRead();
+            }
+            pos = lastPartLen;
           } else {
-            if (query.headerOverlapsRange(header)) {
-              try {
-                emitEntriesFromPage(
-                    sink, file, offset + WALPageHeader.HEADER_SIZE, dataSize, query);
-                metrics.incrementPagesRead();
-              } catch (WALException e) {
-                sink.error(e);
-                return;
-              }
-            }
+            spanning.clearLastCompleted();
+          }
+
+          if (header.isFirstPart() || headerOverlaps) {
+            parseCompleteAndFirstPartEntries(
+                sink,
+                header,
+                pageScratch,
+                pos,
+                dataSize,
+                fileSize - offset,
+                query,
+                headerOverlaps,
+                spanning);
           }
 
         } catch (WALException e) {
@@ -1017,58 +1313,94 @@ public class FileBasedWAL implements WriteAheadLog {
           return;
         }
       }
+
+      if (!sink.isCancelled() && spanning.isActive()) {
+        sink.error(
+            new WALException(
+                "Corrupted WAL file " + walFile.getFileName() + ": incomplete spanning entry"));
+      }
     }
   }
 
-  private <T extends Comparable<T>> void emitEntriesFromPage(
+  private <T extends Comparable<T>> void parseCompleteAndFirstPartEntries(
       FluxSink<WALEntry> sink,
-      RandomAccessFile file,
-      long startOffset,
-      long dataSize,
-      RangeQuery<T> query)
-      throws IOException, WALException {
-    file.seek(startOffset);
-    long endPos = startOffset + dataSize;
+      WALPageHeader header,
+      byte[] pageData,
+      int startPos,
+      int dataSize,
+      long remainingFileBytes,
+      RangeQuery<T> query,
+      boolean headerOverlaps,
+      SpanningReadState spanning)
+      throws WALException {
+    int pos = startPos;
+    boolean startedSpanning = false;
+    boolean isNoContinuationPage = header.getContinuationFlags() == WALPageHeader.NO_CONTINUATION;
 
-    while (file.getFilePointer() < endPos
-        && file.getFilePointer() < file.length()
-        && !sink.isCancelled()) {
-      if (endPos - file.getFilePointer() < ENTRY_HEADER_SIZE) {
-        break;
-      }
-
-      long entryStart = file.getFilePointer();
-      byte entryType = file.readByte();
-
+    while (pos + ENTRY_HEADER_SIZE <= dataSize && !sink.isCancelled()) {
+      byte entryType = pageData[pos];
       if (entryType == 0) {
         break; // Padding
       }
 
-      file.readLong(); // sequence
-      file.readLong(); // timestamp
-      int dataLength = file.readInt();
-
-      if (dataLength < 0 || file.getFilePointer() + dataLength > endPos) {
-        break; // Invalid entry
+      int dataLength = readIntBigEndian(pageData, pos + ENTRY_DATA_LENGTH_OFFSET);
+      if (dataLength < 0) {
+        if (isNoContinuationPage) {
+          break; // Preserve compatibility with legacy v1.0.0 NO_CONTINUATION pages
+        }
+        throw new WALException("invalid entry data length " + dataLength);
       }
 
-      int totalEntrySize = ENTRY_HEADER_SIZE + dataLength;
-      byte[] entryData = new byte[totalEntrySize];
-      file.seek(entryStart);
-      file.readFully(entryData);
-
-      try {
-        WALEntry entry = WALEntry.deserialize(entryData);
-        if (query.entryInRange(entry)) {
-          sink.next(entry);
-          metrics.incrementEntriesRead();
+      long totalEntrySize = (long) ENTRY_HEADER_SIZE + dataLength;
+      if (pos + totalEntrySize <= dataSize) {
+        if (headerOverlaps) {
+          WALEntry entry = WALEntry.deserialize(pageData, pos, (int) totalEntrySize);
+          if (query.entryInRange(entry)) {
+            sink.next(entry);
+            metrics.incrementEntriesRead();
+          }
         }
-      } catch (WALException e) {
-        // Wrap CRC32 validation errors in a "Corrupted page" message for test compatibility
-        throw new WALException(
-            "Corrupted page at offset " + (startOffset - WALPageHeader.HEADER_SIZE), e);
+        pos += (int) totalEntrySize;
+      } else if (header.isFirstPart()) {
+        int chunkLen = dataSize - pos;
+        long remainingAfterCurrentPage = Math.max(0L, remainingFileBytes - pageSize);
+        long fullRemainingPages = remainingAfterCurrentPage / pageSize;
+        long tailDataBytes =
+            Math.max(0L, (remainingAfterCurrentPage % pageSize) - WALPageHeader.HEADER_SIZE);
+        long maxRemainingPayloadBytes =
+            chunkLen + fullRemainingPages * pageDataSize + tailDataBytes;
+        boolean captureSpanning = query.headerEndInRange(header);
+        spanning.start(
+            totalEntrySize, chunkLen, captureSpanning, pageData, pos, maxRemainingPayloadBytes);
+        startedSpanning = true;
+        break;
+      } else if (isNoContinuationPage) {
+        break; // Preserve compatibility with legacy v1.0.0 NO_CONTINUATION pages
+      } else {
+        throw new WALException("entry extends past end of non-FIRST_PART page");
       }
     }
+
+    if (header.isFirstPart() && !startedSpanning && !sink.isCancelled()) {
+      throw new WALException("FIRST_PART flag set without spanning entry");
+    }
+  }
+
+  private static int readIntBigEndian(byte[] data, int offset) {
+    return ((data[offset] & 0xFF) << 24)
+        | ((data[offset + 1] & 0xFF) << 16)
+        | ((data[offset + 2] & 0xFF) << 8)
+        | (data[offset + 3] & 0xFF);
+  }
+
+  private byte[] readPageData(RandomAccessFile file, byte[] pageScratch, int dataSize)
+      throws IOException {
+    if (pageScratch == null) {
+      pageScratch = new byte[pageDataSize];
+    }
+    file.readFully(pageScratch, 0, dataSize);
+    metrics.incrementPagesRead();
+    return pageScratch;
   }
 
   private int countFilesScannedInBinarySearch(int totalFiles) {
@@ -1141,10 +1473,18 @@ public class FileBasedWAL implements WriteAheadLog {
   public void truncate(long upToSequenceNumber) throws WALException {
     lock.writeLock().lock();
     try {
+      ensureActiveFileOpen();
+      // Flush any buffered/pending spanning pages before evaluating file max sequences so
+      // buffered spanning entries are visible on disk and their active segment is never unlinked.
+      flushCurrentPage();
+
       // Find files that can be completely removed
       List<Integer> filesToRemove = new ArrayList<>();
 
       for (Map.Entry<Integer, Path> fileEntry : walFiles.entrySet()) {
+        if (fileEntry.getKey() == currentFileIndex) {
+          continue; // Never unlink the active open WAL segment
+        }
         Path filePath = fileEntry.getValue();
         if (Files.exists(filePath)) {
           long maxSeqInFile = findMaxSequenceInFile(filePath);
@@ -1229,15 +1569,42 @@ public class FileBasedWAL implements WriteAheadLog {
 
     lock.writeLock().lock();
     try {
-      if (currentFile != null) {
-        // Always flush current page before closing
-        sync();
-
-        currentFile.close();
-        currentFile = null;
-        logger.debug("Current WAL file closed and synced");
+      if (closed) {
+        return;
+      }
+      closed = true;
+      if (currentFile == null) {
+        throw new WALException("WAL active file is not open");
       }
 
+      Throwable primaryFailure = null;
+      try {
+        // Always flush current page before closing
+        syncOpenFile();
+      } catch (IOException e) {
+        primaryFailure = new WALException("Failed to sync WAL during close", e);
+        throw (WALException) primaryFailure;
+      } catch (WALException | RuntimeException | Error e) {
+        primaryFailure = e;
+        throw e;
+      } finally {
+        if (currentFile != null) {
+          try {
+            currentFile.close();
+          } catch (IOException closeEx) {
+            if (primaryFailure != null) {
+              primaryFailure.addSuppressed(closeEx);
+            } else {
+              throw new WALException("Failed to close WAL file", closeEx);
+            }
+          } finally {
+            currentFile = null;
+            currentFileLength = 0;
+          }
+        }
+      }
+
+      logger.debug("Current WAL file closed and synced");
       logger.info("FileBasedWAL closed successfully");
     } finally {
       lock.writeLock().unlock();

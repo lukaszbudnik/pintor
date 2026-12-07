@@ -80,7 +80,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 
 ## Phase 1 — Correctness & data-integrity fixes
 
-### 1.1 Fix spanning-entry buffer lifecycle, combined flags, and mixed pages ⬜
+### 1.1 Fix spanning-entry buffer lifecycle, combined flags, and mixed pages ✅
 
 **Problem:**
 - In [FileBasedWAL.java](src/main/java/com/github/lukaszbudnik/wal/FileBasedWAL.java), `writeSpanningEntry()` flushes the final `LAST_PART` page without calling `initializeNewPage()` (unless file rotation happens to occur). Subsequent small entries are appended to the dirty buffer holding already-flushed bytes and `currentPageContinuationFlags == LAST_PART`, then flushed as a second `LAST_PART` page that `emitEntriesFromFile()` **silently drops** (visible in `BackwardCompatibilityTest` where 3 trailing entries are lost in `spanning-entries` and 10 in `mixed-workload`).
@@ -96,11 +96,11 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - Whichever option is chosen, enable real read-back assertions in `ContinuationFlagTest` and `SpanningEntryTest` (zero stubbed `assertTrue(true)` tests) and verify all `v1-wal-files` fixtures.
 
 **Acceptance criteria:**
-- [ ] Writing small entries immediately after a spanning entry (with no file rotation) never drops or duplicates entries on read.
-- [ ] Writing consecutive spanning entries of arbitrary sizes (with and without rotation) round-trips 100% intact.
-- [ ] A spanning entry is never split across two WAL files.
-- [ ] All disabled/stubbed assertions in `SpanningEntryTest` and `ContinuationFlagTest` are restored and passing.
-- [ ] Existing `BackwardCompatibilityTest` fixtures continue to pass.
+- [x] Writing small entries immediately after a spanning entry (with no file rotation) never drops or duplicates entries on read.
+- [x] Writing consecutive spanning entries of arbitrary sizes (with and without rotation) round-trips 100% intact.
+- [x] A spanning entry is never split across two WAL files.
+- [x] All disabled/stubbed assertions in `SpanningEntryTest` and `ContinuationFlagTest` are restored and passing.
+- [x] Existing `BackwardCompatibilityTest` fixtures continue to pass.
 
 ### 1.2 Fix read concurrency, visibility, `size()`, and post-`close()` safety ⬜
 
@@ -324,3 +324,4 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 | 2026-11-28 | 0.1 | README reworked: fixed all non-compiling examples, added badges/Mermaid diagram/"Why Pintor?"/comparison table/GitHub Packages install/honest durability & known limitations, removed duplicated binary format internals, linked `ARCHITECTURE.md` and `ROADMAP.md` | — |
 | 2026-11-28 | 0.2 | `ARCHITECTURE.md` reconciled with actual `1.1.0` codebase: accurate 45B header & 25B entry layouts, real write/spanning/rotation/read/recovery/truncation/locking behavior, exact 9 `WALMetrics` counters, removed unsubstantiated benchmarks and phantom pseudocode | — |
 | 2026-11-28 | CI | Switched Dependabot to monthly grouped updates (`gradle` and `github-actions`) and added native `automerge.yml` (`dependabot/fetch-metadata@v3` + `gh pr merge --auto`) matching `migrator` | — |
+| 2026-12-07 | 1.1 | Implemented Option A spanning-entry buffer lifecycle & mixed/combined-flag (`FIRST_PART \| LAST_PART`) packing in `FileBasedWAL`, prevented file rotation on open spanning entries, unified `LAST_PART` → complete → `FIRST_PART` page reader with v1 backward compatibility, restored all disabled tests in `SpanningEntryTest`/`ContinuationFlagTest`, and updated `README.md` & `ARCHITECTURE.md` | `fix/spanning-entry-buffer-lifecycle` |

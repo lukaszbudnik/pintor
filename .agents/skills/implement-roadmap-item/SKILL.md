@@ -68,3 +68,33 @@ Follow this procedure for **one** `ROADMAP.md` item per branch/PR. Always enforc
    - Always fill out `.github/pull_request_template.md` completely (including `AI Agent / Model Used` as `<AI Agent tool> / <Exact model + reasoning/effort>`, honest compatibility checkboxes, and pasting the generated `<details>` metrics block into the **Development & Verification Metrics** section).
    - If the user asked for unattended PR creation and `gh` is installed and authenticated: push the branch, open a PR via `gh pr create --label ai-generated --body-file -` (if creating from an external fork without label permissions, retry without `--label` and let the maintainer review workflow reconcile `ai-generated`), and monitor `gh pr checks --watch` (`Java CI with Gradle`).
    - Otherwise, do not push; provide the exact `git push -u origin <branch>` command, the ready-to-paste PR description (with metrics), and a concise summary of changes and verification results.
+
+## Addressing Review Feedback (Rework Rounds)
+
+When a PR receives review comments or requested changes (from a human maintainer or automated review such as `review-roadmap-prs`), follow this procedure to keep commits, review scorecards, and per-round metrics chronologically traceable:
+
+1. **Checkout the existing PR branch and read all feedback**
+   - Do **not** create a new branch off `main`; stay on the open PR branch (`git checkout <branch> && git pull --ff-only`).
+   - Read all PR comments and inline reviews (`gh pr view <PR> --comments` and `gh api repos/<owner>/<repo>/pulls/<PR>/comments`) and list every `[P0]`/blocking item plus applicable quality improvements.
+
+2. **Start a fresh rework metrics session**
+   - Run a fresh `start` command on the PR branch so wall-clock duration, `./gradlew` rounds, and token usage measure **this rework round** cleanly (excluding idle review wait time):
+     ```bash
+     python3 .agents/skills/implement-roadmap-item/scripts/collect_dev_metrics.py start \
+       --item <ID> [--conversation-id <id>]
+     ```
+
+3. **Implement fixes, add regression tests, and re-verify**
+   - Address every blocking (`[P0]`) finding first, then any relevant improvement guidelines, preserving backward compatibility (`AGENTS.md`).
+   - Add targeted JUnit regression tests covering every raised finding.
+   - Run all mandatory verification gates wrapped in `collect_dev_metrics.py run -- ...` (`spotlessApply` if needed, `spotlessCheck`, `build`, and `performanceTest` if hot paths changed) and update `README.md` / `ARCHITECTURE.md` / `ROADMAP.md` if behavior or design notes changed.
+
+4. **Commit as a new commit, push, and post a chronological rework comment**
+   - Commit the rework as a **new commit** on the existing PR branch (do **not** amend or force-push previously audited commits, so each commit SHA remains traceable across chronological review rounds).
+   - Generate the rework metrics block right after the final green build and commit:
+     ```bash
+     python3 .agents/skills/implement-roadmap-item/scripts/collect_dev_metrics.py report \
+       [--conversation-id <id>]
+     ```
+   - Push the new commit (`git push`) and monitor `gh pr checks --watch`.
+   - **Keep the original PR description and prior review comments intact.** Post a new PR comment (`gh pr comment <PR> --body-file -`) noting the new commit SHA, how each blocking/quality finding was resolved, and pasting the rework round's `<details>` metrics block (labeled e.g. `Rework Round 1`).

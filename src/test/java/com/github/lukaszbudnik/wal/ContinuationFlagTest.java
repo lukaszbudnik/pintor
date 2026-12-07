@@ -62,30 +62,30 @@ class ContinuationFlagTest {
       file.readFully(headerData);
       WALPageHeader firstPageHeader = WALPageHeader.deserialize(headerData);
 
-      // First page should have the small entry, no spanning flags
+      // First page packs the small entry plus FIRST_PART of the spanning entry
+      assertTrue(
+          firstPageHeader.isFirstPart(),
+          "First page with small entry + spanning entry start should have FIRST_PART flag set");
       assertEquals(
-          WALPageHeader.NO_CONTINUATION,
+          WALPageHeader.FIRST_PART,
           firstPageHeader.getContinuationFlags(),
-          "First page with small entry should have NO_CONTINUATION flag");
+          "First page should have FIRST_PART flag");
+      assertEquals(2, firstPageHeader.getEntryCount(), "First page should count both entries");
 
-      // Read second page header (where spanning entry starts)
+      // Second page continues the spanning entry with MIDDLE_PART
       file.seek(PAGE_SIZE);
       file.readFully(headerData);
       WALPageHeader secondPageHeader = WALPageHeader.deserialize(headerData);
-
-      // Second page should have FIRST_PART flag set
-      assertTrue(
-          secondPageHeader.isFirstPart(),
-          "Page with spanning entry start should have FIRST_PART flag set");
       assertEquals(
-          WALPageHeader.FIRST_PART,
+          WALPageHeader.MIDDLE_PART,
           secondPageHeader.getContinuationFlags(),
-          "Second page should have FIRST_PART flag");
+          "Second page should have MIDDLE_PART flag");
     }
 
-    // Verify data integrity - entry should be readable
+    // Verify data integrity - both entries should be readable
     List<WALEntry> entries = Flux.from(wal.readFrom(0L)).collectList().block();
     assertEquals(2, entries.size());
+    assertEquals("small", new String(entries.get(0).getDataAsBytes()));
     assertEquals(largeData, new String(entries.get(1).getDataAsBytes()));
   }
 
@@ -447,19 +447,13 @@ class ContinuationFlagTest {
   }
 
   /**
-   * Test 4.5: Add unit test for reading page with combined flags Requirements: 4.4
+   * Test 4.5: Unit test for reading page with combined flags Requirements: 4.4
    *
-   * <p>This test verifies that when reading a page with combined FIRST_PART | LAST_PART flags, the
-   * system correctly completes one spanning entry and starts another.
-   *
-   * <p>NOTE: The current implementation has issues with combined flags where data from two entries
-   * gets mixed in the same page. This test is disabled until the combined flags implementation is
-   * fixed.
+   * <p>Verifies that when reading a page with combined FIRST_PART | LAST_PART flags, the system
+   * completes the first spanning entry and reconstructs the second spanning entry intact.
    */
   @Test
   void testReadingPageWithCombinedFlags() throws Exception {
-    // For now, test that we can detect combined flags are created, even if reading fails
-
     // First spanning entry - size it to end with space remaining in a page
     int firstSize = PAGE_DATA_SIZE + (PAGE_DATA_SIZE / 2); // 1.5 pages
     String firstData = "first-spanning-" + "a".repeat(firstSize - 15);
@@ -480,26 +474,11 @@ class ContinuationFlagTest {
       long fileSize = file.length();
       int pageCount = (int) (fileSize / PAGE_SIZE);
 
-      System.out.println("File has " + pageCount + " pages");
-
       for (int i = 0; i < pageCount; i++) {
-        file.seek(i * PAGE_SIZE);
+        file.seek((long) i * PAGE_SIZE);
         byte[] headerData = new byte[WALPageHeader.HEADER_SIZE];
         file.readFully(headerData);
         WALPageHeader pageHeader = WALPageHeader.deserialize(headerData);
-
-        System.out.println(
-            "Page "
-                + i
-                + ": flags="
-                + pageHeader.getContinuationFlags()
-                + " (FIRST="
-                + pageHeader.isFirstPart()
-                + ", MIDDLE="
-                + pageHeader.isMiddlePart()
-                + ", LAST="
-                + pageHeader.isLastPart()
-                + ")");
 
         if (pageHeader.isFirstPart() && pageHeader.isLastPart()) {
           foundCombinedFlags = true;
@@ -507,21 +486,36 @@ class ContinuationFlagTest {
               (byte) (WALPageHeader.FIRST_PART | WALPageHeader.LAST_PART),
               pageHeader.getContinuationFlags(),
               "Combined flags page should have FIRST_PART | LAST_PART (value 5)");
-          System.out.println("Found combined FIRST_PART | LAST_PART flags on page " + i);
           break;
         }
       }
     }
 
     assertTrue(
-        foundCombinedFlags,
-        "Should find a page with combined FIRST_PART | LAST_PART flags. "
-            + "This demonstrates that the write logic creates combined flags, even though "
-            + "the current read logic doesn't handle them correctly.");
+        foundCombinedFlags, "Should find a page with combined FIRST_PART | LAST_PART flags.");
 
-    // NOTE: We don't test reading the entries because the current implementation
-    // has a bug where combined flags cause data corruption during reads.
-    // This will be fixed in a future task.
+    // Verify both entries read back byte-for-byte intact
+    List<WALEntry> entries = Flux.from(wal.readFrom(0L)).collectList().block();
+    assertEquals(2, entries.size(), "Should read back both spanning entries");
+    assertEquals(firstEntry.getSequenceNumber(), entries.get(0).getSequenceNumber());
+    assertEquals(firstData, new String(entries.get(0).getDataAsBytes()));
+    assertEquals(secondEntry.getSequenceNumber(), entries.get(1).getSequenceNumber());
+    assertEquals(secondData, new String(entries.get(1).getDataAsBytes()));
+
+    // Verify range queries targeting each spanning entry individually
+    List<WALEntry> firstOnly =
+        Flux.from(wal.readRange(firstEntry.getSequenceNumber(), firstEntry.getSequenceNumber()))
+            .collectList()
+            .block();
+    assertEquals(1, firstOnly.size());
+    assertEquals(firstData, new String(firstOnly.get(0).getDataAsBytes()));
+
+    List<WALEntry> secondOnly =
+        Flux.from(wal.readRange(secondEntry.getSequenceNumber(), secondEntry.getSequenceNumber()))
+            .collectList()
+            .block();
+    assertEquals(1, secondOnly.size());
+    assertEquals(secondData, new String(secondOnly.get(0).getDataAsBytes()));
   }
 
   /**
@@ -582,15 +576,23 @@ class ContinuationFlagTest {
               + ", flags="
               + firstPageHeader.getContinuationFlags());
 
-      // The first page should contain the complete entries
-      // The exact behavior depends on whether the spanning entry fits in the first page or not
-      assertTrue(
-          firstPageHeader.getEntryCount() >= 3,
-          "First page should contain at least the 3 complete entries");
+      // First page packs the 3 complete entries plus FIRST_PART of the spanning entry
+      assertEquals(
+          4,
+          firstPageHeader.getEntryCount(),
+          "First page should contain 3 complete entries + 1 spanning entry start");
+      assertEquals(
+          WALPageHeader.FIRST_PART,
+          firstPageHeader.getContinuationFlags(),
+          "First page should have FIRST_PART flag");
       assertEquals(
           entry1.getSequenceNumber(),
           firstPageHeader.getFirstSequence(),
           "First page should start with first complete entry");
+      assertEquals(
+          spanningEntry.getSequenceNumber(),
+          firstPageHeader.getLastSequence(),
+          "First page should end with spanning entry sequence");
 
       // Check if there are subsequent pages with spanning entry parts
       long fileSize = file.length();
@@ -688,12 +690,14 @@ class ContinuationFlagTest {
 
     assertTrue(
         foundCombinedFlags,
-        "Should find at least one page with combined FIRST_PART | LAST_PART flags. "
-            + "This happens when a page contains the last part of one spanning entry "
-            + "and the first part of another spanning entry.");
+        "Should find at least one page with combined FIRST_PART | LAST_PART flags.");
 
-    // NOTE: We don't verify data integrity by reading because the current implementation
-    // has a bug with combined flags where data gets corrupted during reads.
-    // The write logic correctly creates combined flags, but the read logic needs to be fixed.
+    // Verify full data integrity when reading back both spanning entries
+    List<WALEntry> entries = Flux.from(wal.readFrom(0L)).collectList().block();
+    assertEquals(2, entries.size(), "Both spanning entries must be readable");
+    assertEquals(0L, entries.get(0).getSequenceNumber());
+    assertEquals(firstSpanningData, new String(entries.get(0).getDataAsBytes()));
+    assertEquals(1L, entries.get(1).getSequenceNumber());
+    assertEquals(secondSpanningData, new String(entries.get(1).getDataAsBytes()));
   }
 }

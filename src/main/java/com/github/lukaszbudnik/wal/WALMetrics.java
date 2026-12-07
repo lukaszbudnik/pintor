@@ -124,6 +124,10 @@ public class WALMetrics {
     pagesWritten.incrementAndGet();
   }
 
+  void incrementPagesWritten(long count) {
+    pagesWritten.addAndGet(count);
+  }
+
   void incrementFilesCreated() {
     filesCreated.incrementAndGet();
   }
