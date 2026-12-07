@@ -57,7 +57,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] Consistent `1.0.0` / `1.1.0` vs storage format `v1` terminology.
 - [x] Planned work links to `ROADMAP.md` rather than appearing as already implemented.
 
-### 0.3 Contributor & AI-PR guardrails ⬜
+### 0.3 Contributor & AI-PR guardrails ✅
 
 **Problem:**
 - Pintor has no `CONTRIBUTING.md`, no PR/issue templates, and no documented verification workflow for external contributors or coding agents (Spotless formatting, JUnit tests, JaCoCo ≥ 80% coverage, performance tests).
@@ -68,13 +68,13 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
   - How to pick an item from `ROADMAP.md` and satisfy its acceptance criteria.
   - Exact local verification commands: `./gradlew spotlessApply check` (format + tests + JaCoCo ≥ 80%) and `./gradlew performanceTest`.
   - Code conventions (Java 25 LTS, Google Java Format via Spotless, backward compatibility with `src/test/resources/v1-wal-files/`).
-- Add `.github/PULL_REQUEST_TEMPLATE.md` with a concise checklist (roadmap item reference, tests added, `spotlessCheck` + `check` passing, docs updated).
+- Add `.github/pull_request_template.md` with a concise checklist (roadmap item reference, tests added, `spotlessCheck` + `check` passing, docs updated).
 - Review `.github/workflows/gradle.yml` to ensure `spotlessCheck` and `jacocoTestCoverageVerification` always gate PRs cleanly.
 
 **Acceptance criteria:**
-- [ ] `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md` exist and are linked from `README.md`.
-- [ ] CI verifies formatting (`spotlessCheck`), unit tests, and ≥ 80% coverage on every PR.
-- [ ] An external contributor (or coding agent) can go from fork to green PR on any `ROADMAP.md` item without guesswork.
+- [x] `CONTRIBUTING.md` and `.github/pull_request_template.md` exist and are linked from `README.md`.
+- [x] CI verifies formatting (`spotlessCheck`), unit tests, and ≥ 80% coverage on every PR.
+- [x] An external contributor (or coding agent) can go from fork to green PR on any `ROADMAP.md` item without guesswork.
 
 ---
 
@@ -324,4 +324,5 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 | 2026-11-28 | 0.1 | README reworked: fixed all non-compiling examples, added badges/Mermaid diagram/"Why Pintor?"/comparison table/GitHub Packages install/honest durability & known limitations, removed duplicated binary format internals, linked `ARCHITECTURE.md` and `ROADMAP.md` | — |
 | 2026-11-28 | 0.2 | `ARCHITECTURE.md` reconciled with actual `1.1.0` codebase: accurate 45B header & 25B entry layouts, real write/spanning/rotation/read/recovery/truncation/locking behavior, exact 9 `WALMetrics` counters, removed unsubstantiated benchmarks and phantom pseudocode | — |
 | 2026-11-28 | CI | Switched Dependabot to monthly grouped updates (`gradle` and `github-actions`) and added native `automerge.yml` (`dependabot/fetch-metadata@v3` + `gh pr merge --auto`) matching `migrator` | — |
-| 2026-12-07 | 1.1 | Implemented Option A spanning-entry buffer lifecycle & mixed/combined-flag (`FIRST_PART \| LAST_PART`) packing in `FileBasedWAL`, prevented file rotation on open spanning entries, unified `LAST_PART` → complete → `FIRST_PART` page reader with v1 backward compatibility, restored all disabled tests in `SpanningEntryTest`/`ContinuationFlagTest`, and updated `README.md` & `ARCHITECTURE.md` | `fix/spanning-entry-buffer-lifecycle` |
+| 2026-12-07 | 1.1 | Implemented Option A spanning-entry buffer lifecycle & mixed/combined-flag (`FIRST_PART \| LAST_PART`) packing in `FileBasedWAL`, prevented file rotation on open spanning entries, unified `LAST_PART` → complete → `FIRST_PART` page reader with v1 backward compatibility, restored all disabled tests in `SpanningEntryTest`/`ContinuationFlagTest`, and updated `README.md` & `ARCHITECTURE.md` | PR #64 |
+| 2026-12-08 | 0.1–0.3 | Completed Phase 0 docs & contributor readiness: added `CONTRIBUTING.md` (delegating AI-agent details to `AGENTS.md` + `SKILL.md`), added Maven install coords & post-`1.1` accuracy updates in `README.md`, documented post-`1.1` write/read/interruption/rollback invariants & fixed Mermaid diagrams/section refs in `ARCHITECTURE.md`, and recorded PR #64 lessons in `AGENTS.md` & `SKILL.md` | `docs/phase-0-readme-architecture-contributing` |

@@ -88,6 +88,24 @@ dependencies {
 }
 ```
 
+```xml
+<!-- pom.xml (configure GitHub Packages credentials in ~/.m2/settings.xml) -->
+<repositories>
+    <repository>
+        <id>github</id>
+        <url>https://maven.pkg.github.com/lukaszbudnik/pintor</url>
+    </repository>
+</repositories>
+
+<dependencies>
+    <dependency>
+        <groupId>com.github.lukaszbudnik</groupId>
+        <artifactId>pintor</artifactId>
+        <version>1.1.0</version>
+    </dependency>
+</dependencies>
+```
+
 ---
 
 ## Usage
@@ -132,7 +150,7 @@ try (WriteAheadLog wal = new FileBasedWAL(Paths.get("/path/to/wal"))) {
 
 ### Large entries (page spanning)
 
-Entries larger than a single page (`pageSize - 45` bytes) are automatically split across consecutive pages within the same WAL segment:
+Entries whose serialized size (`25`-byte entry header + payload) exceeds a single page's data section (`pageSize - 45` bytes — i.e., payloads larger than `8,122` bytes with default `8KB` pages) are automatically split across consecutive pages within the same WAL segment:
 
 ```java
 try (WriteAheadLog wal = new FileBasedWAL(Paths.get("/path/to/wal"))) {
@@ -174,6 +192,8 @@ try (WriteAheadLog wal = new FileBasedWAL(Paths.get("/path/to/wal"))) {
 Opening a `FileBasedWAL` on an existing directory reads the last 45-byte page header of the newest segment in O(1) to restore the sequence counter:
 
 ```java
+import java.nio.file.Path;
+
 Path walDir = Paths.get("/path/to/wal");
 
 // Session 1
@@ -251,18 +271,18 @@ Pintor has two runtime dependencies:
 |---|---|
 | `WALEntry createAndAppend(ByteBuffer data)` | Assigns the next sequence number and appends a single entry to the page buffer. |
 | `List<WALEntry> createAndAppendBatch(List<ByteBuffer> dataList)` | Assigns consecutive sequence numbers and appends a batch of entries under one write lock. |
-| `void sync()` | Flushes the current page buffer (if non-empty) and calls `FileDescriptor.sync()`. |
+| `void sync()` | Flushes any buffered/pending pages (if non-empty) and ensures `FileDescriptor.sync()` has run; throws `WALException` if closed or if the active segment is unavailable. |
 | `Publisher<WALEntry> readFrom(long fromSequenceNumber)` | Reads entries with sequence `>= fromSequenceNumber`. |
 | `Publisher<WALEntry> readRange(long fromSequenceNumber, long toSequenceNumber)` | Reads entries in `[fromSequenceNumber, toSequenceNumber]`. |
 | `Publisher<WALEntry> readFrom(Instant fromTimestamp)` | Reads entries with timestamp `>= fromTimestamp`. |
 | `Publisher<WALEntry> readRange(Instant fromTimestamp, Instant toTimestamp)` | Reads entries in `[fromTimestamp, toTimestamp]`. |
-| `void truncate(long upToSequenceNumber)` | Deletes complete WAL files whose max sequence is `< upToSequenceNumber`. |
+| `void truncate(long upToSequenceNumber)` | Flushes buffered pages and deletes closed WAL files whose max sequence is `< upToSequenceNumber` (never unlinks the active segment). |
 | `long getCurrentSequenceNumber()` | Last assigned sequence number, or `-1` if empty. |
 | `long getNextSequenceNumber()` | Next sequence number to be assigned (`current + 1`, starts at `0`). |
 | `long size()` | Returns `currentSequenceNumber + 1` (cumulative count; does not currently decrease after `truncate()`). |
 | `boolean isEmpty()` | Returns `currentSequenceNumber == -1`. |
 | `WALMetrics getMetrics()` | Returns cumulative atomic operational counters. |
-| `void close()` | Syncs buffered data and closes the active WAL file. |
+| `void close()` | Flushes and syncs buffered data, closes the active WAL file, and marks the WAL closed (idempotent once closed). |
 
 ### `WALMetrics`
 
@@ -291,11 +311,11 @@ long pagesScanned   = metrics.getPagesScanned();
 
 Pintor is honest about what works today and what still needs fixing. Every item below is tracked with concrete acceptance criteria in [ROADMAP.md](ROADMAP.md):
 
-- **Durability semantics**: `createAndAppend()` and `createAndAppendBatch()` write into an in-memory page buffer; data is flushed and `fsync`'d only when a page fills, on `sync()`, before a read, or on `close()`. Configurable sync policies (e.g. `fsync` per write) are not yet implemented ([ROADMAP.md §3.1](ROADMAP.md#31-configurable-sync-policies--builder--config-api-)).
-- **Read concurrency**: write operations use a `ReentrantReadWriteLock` write lock, but `readRange()` does not currently acquire the read lock while inspecting `walFiles`, so concurrent reads alongside rotations or `truncate()` are not yet race-free ([ROADMAP.md §1.2](ROADMAP.md#12-fix-read-concurrency-visibility-size-and-post-close-safety-)).
+- **Durability semantics**: `createAndAppend()` and `createAndAppendBatch()` write into an in-memory page buffer (with pending spanning prefixes capped at `1MB`); data is flushed and `fsync`'d when a page fills, when the pending spanning cap or `maxFileSize` is reached, on `sync()`, before a read, on `truncate()`, or on `close()`. Transient flush `IOException`s roll back partial disk writes without discarding previously accepted buffered entries. Configurable sync policies (e.g. `fsync` per write) are tracked in [ROADMAP.md §3.1](ROADMAP.md#31-configurable-sync-policies--builder--config-api-).
+- **Read concurrency & post-`close()` accessors**: write-locked operations (`createAndAppend`, `createAndAppendBatch`, `sync`, `truncate`, `close`, and reads via pre-read `sync()`) reject calls after `close()` with `WALException`, but `readRange()` does not currently acquire `lock.readLock()` while inspecting `walFiles`, and read-only accessors (`getCurrentSequenceNumber`, `getNextSequenceNumber`, `size`, `isEmpty`) read non-`volatile` state without locking ([ROADMAP.md §1.2](ROADMAP.md#12-fix-read-concurrency-visibility-size-and-post-close-safety-)).
 - **Range query complexity**: file selection uses binary search (`O(log(files))`), while pages inside each overlapping file are currently scanned linearly (`O(pages)`). True page-level binary search is tracked in [ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-).
 - **Backpressure**: read methods return `Publisher<WALEntry>`, but currently push entries eagerly via `Flux.create(..., BUFFER)` rather than honoring downstream demand ([ROADMAP.md §2.2](ROADMAP.md#22-honor-reactive-streams-backpressure-in-readrange--readfrom-)).
-- **Crash recovery & `truncate()`**: recovery expects a page-aligned newest file (no torn-tail truncation yet) and resets sequence to `-1` if the newest file is empty; `truncate()` currently scans files byte-by-byte instead of reading page headers ([ROADMAP.md §1.3–1.4](ROADMAP.md#13-fix-truncate-to-use-o1-page-headers-and-protect-the-active-wal-file-)).
+- **Crash recovery & `truncate()`**: recovery expects a page-aligned newest file (no torn-tail truncation yet) and resets sequence to `-1` if the newest file is empty; `truncate()` flushes buffered pages and protects the active open segment, but still scans closed files byte-by-byte instead of reading page headers in `O(1)` ([ROADMAP.md §1.3–1.4](ROADMAP.md#13-fix-truncate-to-use-o1-page-headers-and-protect-the-active-wal-file-)).
 - **`ByteBuffer` position**: `WALEntry` currently calls `rewind()` on a duplicate of the input buffer, reading from index `0` instead of the caller's current `position()` ([ROADMAP.md §1.5](ROADMAP.md#15-fix-bytebuffer-slicing-empty-payloads-input-validation-and-batch-atomicity-)).
 - **Rotation callbacks**: `FileRotationCallback` executes synchronously while holding the write lock ([ROADMAP.md §3.2](ROADMAP.md#32-non-blocking-file-rotation-callbacks--checkpoint-entry-decision-)).
 
@@ -303,17 +323,17 @@ Pintor is honest about what works today and what still needs fixing. Every item 
 
 ## Contributing
 
-Contributions — including well-tested, AI-assisted pull requests — are explicitly welcome!
+Contributions — including well-tested, AI-assisted pull requests — are explicitly welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contributor workflow, [AGENTS.md](AGENTS.md) for AI-agent engineering rules, and [.github/pull_request_template.md](.github/pull_request_template.md) for the PR checklist.
 
 1. Pick an open item (`⬜`) from [ROADMAP.md](ROADMAP.md) (or open an issue to discuss a new idea).
-2. Fork the repo and create a feature branch.
-3. Follow the item's **Acceptance criteria** and keep backward compatibility with the v1 fixtures under `src/test/resources/v1-wal-files/`.
+2. Fork the repo and create a feature/fix branch off `main`.
+3. Follow the item's **Acceptance criteria** and keep backward compatibility with the immutable format v1 fixtures under `src/test/resources/v1-wal-files/`.
 4. Format and verify locally before opening a PR:
    ```bash
    ./gradlew spotlessApply build
    ```
-   (`build` runs unit tests, Spotless formatting checks, and enforces the 80% JaCoCo line/branch coverage gate.)
-5. Submit a pull request referencing the roadmap item.
+   (`build` compiles with the Java 25 LTS toolchain, runs unit/backward-compatibility tests, verifies Spotless formatting, and enforces the 80% JaCoCo instruction coverage gate.)
+5. Submit a pull request filling out [.github/pull_request_template.md](.github/pull_request_template.md) and referencing the roadmap item.
 
 ---
 
