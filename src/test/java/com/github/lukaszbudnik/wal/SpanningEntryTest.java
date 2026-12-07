@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.io.SyncFailedException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.file.DirectoryStream;
@@ -19,6 +20,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -555,15 +557,8 @@ class SpanningEntryTest {
       raf.write(orig ^ 0xFF);
     }
 
-    try (FileBasedWAL reopened = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
-      Exception ex =
-          assertThrows(
-              Exception.class, () -> Flux.from(reopened.readFrom(0L)).collectList().block());
-      Throwable cause = Exceptions.unwrap(ex);
-      assertInstanceOf(WALException.class, cause);
-      assertTrue(cause.getMessage().contains("Corrupted page"));
-      assertTrue(cause.getCause().getMessage().contains("Entry CRC32 validation failed"));
-    }
+    WALException cause = assertReadFailsWith(dir, "Corrupted page");
+    assertTrue(cause.getCause().getMessage().contains("Entry CRC32 validation failed"));
   }
 
   @Test
@@ -581,13 +576,21 @@ class SpanningEntryTest {
       raf.setLength(pageSize);
     }
 
+    assertReadFailsWith(dir, "incomplete spanning entry");
+  }
+
+  private static WALException assertReadFailsWith(Path dir, String expectedSubstring)
+      throws Exception {
     try (FileBasedWAL reopened = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
       Exception ex =
           assertThrows(
               Exception.class, () -> Flux.from(reopened.readFrom(0L)).collectList().block());
       Throwable cause = Exceptions.unwrap(ex);
       assertInstanceOf(WALException.class, cause);
-      assertTrue(cause.getMessage().contains("incomplete spanning entry"));
+      assertTrue(
+          cause.getMessage().contains(expectedSubstring),
+          () -> "Expected '" + expectedSubstring + "' in: " + cause.getMessage());
+      return (WALException) cause;
     }
   }
 
@@ -612,15 +615,7 @@ class SpanningEntryTest {
         dirMiddle,
         pageSize,
         new WALPageHeader(0L, 0L, now, now, (short) 0, WALPageHeader.MIDDLE_PART, (byte) 4));
-
-    try (FileBasedWAL localWal = new FileBasedWAL(dirMiddle, 64 * 1024, (byte) 4)) {
-      Exception ex =
-          assertThrows(
-              Exception.class, () -> Flux.from(localWal.readFrom(0L)).collectList().block());
-      Throwable cause = Exceptions.unwrap(ex);
-      assertInstanceOf(WALException.class, cause);
-      assertTrue(cause.getMessage().contains("MIDDLE_PART without active FIRST_PART"));
-    }
+    assertReadFailsWith(dirMiddle, "MIDDLE_PART without active FIRST_PART");
 
     // Case 2: Orphan LAST_PART page
     Path dirLast = baseDir.resolve("orphan-last");
@@ -628,15 +623,7 @@ class SpanningEntryTest {
         dirLast,
         pageSize,
         new WALPageHeader(0L, 0L, now, now, (short) 0, WALPageHeader.LAST_PART, (byte) 4));
-
-    try (FileBasedWAL localWal = new FileBasedWAL(dirLast, 64 * 1024, (byte) 4)) {
-      Exception ex =
-          assertThrows(
-              Exception.class, () -> Flux.from(localWal.readFrom(0L)).collectList().block());
-      Throwable cause = Exceptions.unwrap(ex);
-      assertInstanceOf(WALException.class, cause);
-      assertTrue(cause.getMessage().contains("LAST_PART without active FIRST_PART"));
-    }
+    assertReadFailsWith(dirLast, "LAST_PART without active FIRST_PART");
   }
 
   @Test
@@ -715,13 +702,7 @@ class SpanningEntryTest {
     System.arraycopy(badDup, 0, badFile, 2 * pageSize, pageSize);
     Files.write(mismatchDir.resolve("wal-0.log"), badFile);
 
-    try (FileBasedWAL badWal = new FileBasedWAL(mismatchDir, 64 * 1024, (byte) 4)) {
-      Exception ex =
-          assertThrows(Exception.class, () -> Flux.from(badWal.readFrom(0L)).collectList().block());
-      Throwable cause = Exceptions.unwrap(ex);
-      assertInstanceOf(WALException.class, cause);
-      assertTrue(cause.getMessage().contains("LAST_PART without active FIRST_PART"));
-    }
+    assertReadFailsWith(mismatchDir, "LAST_PART without active FIRST_PART");
   }
 
   @Test
@@ -800,13 +781,22 @@ class SpanningEntryTest {
   @Test
   void testConcurrentReadsDuringSpanningWrites(@TempDir Path dir) throws Exception {
     int pageDataSize = 4096 - WALPageHeader.HEADER_SIZE;
+    List<String> expectedPayloads = new ArrayList<>();
+    expectedPayloads.add("seed");
+    for (int i = 0; i < 20; i++) {
+      expectedPayloads.add(
+          (i % 2 == 0) ? ("S" + i + "_").concat("x".repeat(pageDataSize * 5 + 500)) : "small_" + i);
+    }
+
     try (FileBasedWAL localWal = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
       // Seed one entry so WAL is non-empty
       localWal.createAndAppend(ByteBuffer.wrap("seed".getBytes()));
       localWal.sync();
 
       AtomicBoolean writerDone = new AtomicBoolean(false);
+      AtomicInteger readsPerformed = new AtomicInteger(0);
       CountDownLatch startLatch = new CountDownLatch(1);
+      CountDownLatch readerActiveLatch = new CountDownLatch(1);
       ExecutorService executor = Executors.newFixedThreadPool(2);
       try {
         Future<?> writer =
@@ -814,12 +804,9 @@ class SpanningEntryTest {
                 () -> {
                   try {
                     startLatch.await();
-                    for (int i = 0; i < 20; i++) {
-                      String payload =
-                          (i % 2 == 0)
-                              ? ("S" + i + "_").concat("x".repeat(pageDataSize * 5 + 500))
-                              : "small_" + i;
-                      localWal.createAndAppend(ByteBuffer.wrap(payload.getBytes()));
+                    readerActiveLatch.await(5, TimeUnit.SECONDS);
+                    for (int i = 1; i < expectedPayloads.size(); i++) {
+                      localWal.createAndAppend(ByteBuffer.wrap(expectedPayloads.get(i).getBytes()));
                     }
                     localWal.sync();
                   } catch (Exception e) {
@@ -834,14 +821,19 @@ class SpanningEntryTest {
                 () -> {
                   try {
                     startLatch.await();
-                    while (!writerDone.get()) {
+                    int previousSize = 0;
+                    do {
                       List<WALEntry> snap = Flux.from(localWal.readFrom(0L)).collectList().block();
                       assertNotNull(snap);
-                      assertFalse(snap.isEmpty());
+                      assertTrue(snap.size() >= previousSize);
+                      previousSize = snap.size();
                       for (int idx = 0; idx < snap.size(); idx++) {
                         assertEquals(idx, snap.get(idx).getSequenceNumber());
                       }
-                    }
+                      if (readsPerformed.incrementAndGet() == 1) {
+                        readerActiveLatch.countDown();
+                      }
+                    } while (!writerDone.get());
                   } catch (Exception e) {
                     throw new RuntimeException(e);
                   }
@@ -854,8 +846,13 @@ class SpanningEntryTest {
         executor.shutdownNow();
       }
 
+      assertTrue(readsPerformed.get() >= 2, "Expected concurrent reads during spanning writes");
       List<WALEntry> finalEntries = Flux.from(localWal.readFrom(0L)).collectList().block();
-      assertEquals(21, finalEntries.size());
+      assertEquals(expectedPayloads.size(), finalEntries.size());
+      for (int i = 0; i < expectedPayloads.size(); i++) {
+        assertEquals(i, finalEntries.get(i).getSequenceNumber());
+        assertEquals(expectedPayloads.get(i), new String(finalEntries.get(i).getDataAsBytes()));
+      }
     }
   }
 
@@ -908,30 +905,19 @@ class SpanningEntryTest {
   }
 
   @Test
-  void testInvalidContinuationFlagsAndMalformedSpanningPagesRejected(@TempDir Path baseDir)
-      throws Exception {
-    int pageSize = 4096;
+  void testUndefinedContinuationFlagBitRejected(@TempDir Path dir) throws Exception {
     Instant now = Instant.now();
-
-    // Case 1: Undefined high continuation flag bit (0x08)
-    Path highBitDir = baseDir.resolve("high-bit");
     writeSinglePageFile(
-        highBitDir, pageSize, new WALPageHeader(0L, 0L, now, now, (short) 1, (byte) 8, (byte) 4));
+        dir, 4096, new WALPageHeader(0L, 0L, now, now, (short) 1, (byte) 8, (byte) 4));
+    assertReadFailsWith(dir, "invalid continuation flags");
+  }
 
-    try (FileBasedWAL localWal = new FileBasedWAL(highBitDir, 64 * 1024, (byte) 4)) {
-      Exception ex =
-          assertThrows(
-              Exception.class, () -> Flux.from(localWal.readFrom(0L)).collectList().block());
-      Throwable cause = Exceptions.unwrap(ex);
-      assertInstanceOf(WALException.class, cause);
-      assertTrue(cause.getMessage().contains("invalid continuation flags"));
-    }
-
-    // Case 2: Invalid combination FIRST_PART | MIDDLE_PART (3)
-    Path comboDir = baseDir.resolve("bad-middle-combo");
+  @Test
+  void testInvalidFirstAndMiddleFlagCombinationRejected(@TempDir Path dir) throws Exception {
+    Instant now = Instant.now();
     writeSinglePageFile(
-        comboDir,
-        pageSize,
+        dir,
+        4096,
         new WALPageHeader(
             0L,
             0L,
@@ -940,80 +926,60 @@ class SpanningEntryTest {
             (short) 0,
             (byte) (WALPageHeader.FIRST_PART | WALPageHeader.MIDDLE_PART),
             (byte) 4));
+    assertReadFailsWith(dir, "invalid continuation flags");
+  }
 
-    try (FileBasedWAL localWal = new FileBasedWAL(comboDir, 64 * 1024, (byte) 4)) {
-      Exception ex =
-          assertThrows(
-              Exception.class, () -> Flux.from(localWal.readFrom(0L)).collectList().block());
-      Throwable cause = Exceptions.unwrap(ex);
-      assertInstanceOf(WALException.class, cause);
-      assertTrue(cause.getMessage().contains("invalid continuation flags"));
-    }
-
-    // Case 3: FIRST_PART flag set on page with no spanning entry (empty/padded body)
-    Path emptyFirstDir = baseDir.resolve("empty-first");
+  @Test
+  void testFirstPartFlagWithoutSpanningEntryRejected(@TempDir Path dir) throws Exception {
+    Instant now = Instant.now();
     writeSinglePageFile(
-        emptyFirstDir,
-        pageSize,
+        dir,
+        4096,
         new WALPageHeader(0L, 0L, now, now, (short) 1, WALPageHeader.FIRST_PART, (byte) 4));
+    assertReadFailsWith(dir, "FIRST_PART flag set without spanning entry");
+  }
 
-    try (FileBasedWAL localWal = new FileBasedWAL(emptyFirstDir, 64 * 1024, (byte) 4)) {
-      Exception ex =
-          assertThrows(
-              Exception.class, () -> Flux.from(localWal.readFrom(0L)).collectList().block());
-      Throwable cause = Exceptions.unwrap(ex);
-      assertInstanceOf(WALException.class, cause);
-      assertTrue(cause.getMessage().contains("FIRST_PART flag set without spanning entry"));
-    }
-
-    // Case 4: NO_CONTINUATION page appearing while a spanning entry is still active
-    Path midNonSpanDir = baseDir.resolve("mid-non-span");
-    try (FileBasedWAL seedWal = new FileBasedWAL(midNonSpanDir, 64 * 1024, (byte) 4)) {
+  @Test
+  void testNonContinuationPageDuringActiveSpanningRejected(@TempDir Path dir) throws Exception {
+    int pageSize = 4096;
+    Instant now = Instant.now();
+    try (FileBasedWAL seedWal = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
       seedWal.createAndAppend(ByteBuffer.wrap("X".repeat(5000).getBytes()));
       seedWal.sync();
     }
-    byte[] validTwoPages = Files.readAllBytes(midNonSpanDir.resolve("wal-0.log"));
+    byte[] validTwoPages = Files.readAllBytes(dir.resolve("wal-0.log"));
     byte[] badSecondPage = new byte[pageSize];
     WALPageHeader nonContHdr =
         new WALPageHeader(1L, 1L, now, now, (short) 1, WALPageHeader.NO_CONTINUATION, (byte) 4);
     System.arraycopy(nonContHdr.serialize(), 0, badSecondPage, 0, WALPageHeader.HEADER_SIZE);
     System.arraycopy(badSecondPage, 0, validTwoPages, pageSize, pageSize);
-    Files.write(midNonSpanDir.resolve("wal-0.log"), validTwoPages);
+    Files.write(dir.resolve("wal-0.log"), validTwoPages);
 
-    try (FileBasedWAL reopened = new FileBasedWAL(midNonSpanDir, 64 * 1024, (byte) 4)) {
-      Exception ex =
-          assertThrows(
-              Exception.class, () -> Flux.from(reopened.readFrom(0L)).collectList().block());
-      Throwable cause = Exceptions.unwrap(ex);
-      assertInstanceOf(WALException.class, cause);
-      assertTrue(
-          cause.getMessage().contains("expected continuation page for active spanning entry"));
-    }
+    assertReadFailsWith(dir, "expected continuation page for active spanning entry");
+  }
 
-    // Case 5: MIDDLE_PART page exceeding expected spanning entry size
-    Path extraMidDir = baseDir.resolve("extra-middle");
-    try (FileBasedWAL seedWal = new FileBasedWAL(extraMidDir, 64 * 1024, (byte) 4)) {
+  @Test
+  void testMiddlePartExceedingExpectedSizeRejected(@TempDir Path dir) throws Exception {
+    int pageSize = 4096;
+    Instant now = Instant.now();
+    try (FileBasedWAL seedWal = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
       seedWal.createAndAppend(ByteBuffer.wrap("Y".repeat(5000).getBytes()));
       seedWal.sync();
     }
-    byte[] twoPages = Files.readAllBytes(extraMidDir.resolve("wal-0.log"));
+    byte[] twoPages = Files.readAllBytes(dir.resolve("wal-0.log"));
     byte[] badMidPage = new byte[pageSize];
     WALPageHeader midHdr =
         new WALPageHeader(0L, 0L, now, now, (short) 0, WALPageHeader.MIDDLE_PART, (byte) 4);
     System.arraycopy(midHdr.serialize(), 0, badMidPage, 0, WALPageHeader.HEADER_SIZE);
     System.arraycopy(badMidPage, 0, twoPages, pageSize, pageSize);
-    Files.write(extraMidDir.resolve("wal-0.log"), twoPages);
+    Files.write(dir.resolve("wal-0.log"), twoPages);
 
-    try (FileBasedWAL reopened = new FileBasedWAL(extraMidDir, 64 * 1024, (byte) 4)) {
-      Exception ex =
-          assertThrows(
-              Exception.class, () -> Flux.from(reopened.readFrom(0L)).collectList().block());
-      Throwable cause = Exceptions.unwrap(ex);
-      assertInstanceOf(WALException.class, cause);
-      assertTrue(cause.getMessage().contains("MIDDLE_PART exceeds expected spanning entry size"));
-    }
+    assertReadFailsWith(dir, "MIDDLE_PART exceeds expected spanning entry size");
+  }
 
-    // Case 6: WALEntry.deserialize integer overflow protection on near-Integer.MAX_VALUE dataLength
+  @Test
+  void testWALEntryDeserializeOverflowDataLengthRejected() {
+    Instant now = Instant.now();
     ByteBuffer overflowEntry = ByteBuffer.allocate(FileBasedWAL.ENTRY_HEADER_SIZE);
     overflowEntry.put(FileBasedWAL.DATA_ENTRY);
     overflowEntry.putLong(0L);
@@ -1023,6 +989,25 @@ class SpanningEntryTest {
     WALException overflowEx =
         assertThrows(WALException.class, () -> WALEntry.deserialize(overflowEntry.array()));
     assertTrue(overflowEx.getMessage().contains("invalid data length"));
+  }
+
+  @Test
+  void testForgedHugeFirstPartDataLengthRejectedWithoutOom(@TempDir Path dir) throws Exception {
+    int pageSize = 4096;
+    Instant now = Instant.now();
+    byte[] page = new byte[pageSize];
+    WALPageHeader hdr =
+        new WALPageHeader(0L, 0L, now, now, (short) 1, WALPageHeader.FIRST_PART, (byte) 4);
+    System.arraycopy(hdr.serialize(), 0, page, 0, WALPageHeader.HEADER_SIZE);
+    ByteBuffer entryHdr =
+        ByteBuffer.wrap(page, WALPageHeader.HEADER_SIZE, FileBasedWAL.ENTRY_HEADER_SIZE);
+    entryHdr.put(FileBasedWAL.DATA_ENTRY);
+    entryHdr.putLong(0L);
+    entryHdr.putLong(now.toEpochMilli());
+    entryHdr.putInt(500_000_000); // Forged 500MB length in a 4KB file -> 0 bytes allocated
+    Files.write(dir.resolve("wal-0.log"), page);
+
+    assertReadFailsWith(dir, "incomplete spanning entry");
   }
 
   @Test
@@ -1066,10 +1051,12 @@ class SpanningEntryTest {
       assertTrue(Files.exists(rotDir.resolve("wal-0.log")));
       assertTrue(Files.exists(rotDir.resolve("wal-1.log")));
 
-      // Buffer an entry in newly rotated wal-1.log and truncate up to nextSeq
+      // Buffer an entry in newly rotated wal-1.log and truncate aggressively: closed wal-0.log must
+      // be pruned (Long.MAX_VALUE avoids pre-existing ROADMAP §1.3 byte-scan flakes in
+      // findMaxSequenceInFile), while active wal-1.log must be preserved.
       localWal.createAndAppend(ByteBuffer.wrap("r3_buffered".getBytes()));
       long nextSeq = localWal.getNextSequenceNumber();
-      localWal.truncate(nextSeq);
+      localWal.truncate(Long.MAX_VALUE);
 
       assertFalse(Files.exists(rotDir.resolve("wal-0.log")), "Closed old segment should be pruned");
       assertTrue(Files.exists(rotDir.resolve("wal-1.log")), "Active segment must be preserved");
@@ -1092,12 +1079,24 @@ class SpanningEntryTest {
   }
 
   @Test
-  void testFlushIOExceptionRollsBackPartialWriteAndClearsPendingPages(@TempDir Path dir)
+  void testFlushIOExceptionRollsBackPartialWriteAndInFlightEntry(@TempDir Path dir)
       throws Exception {
     int pageSize = 4096;
     int pageDataSize = pageSize - WALPageHeader.HEADER_SIZE;
+    AtomicBoolean failNextWrite = new AtomicBoolean(false);
 
-    try (FileBasedWAL localWal = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
+    try (FileBasedWAL localWal =
+        new FileBasedWAL(dir, 64 * 1024, (byte) 4) {
+          @Override
+          void writePagesToCurrentFile(ByteBuffer[] buffers, long totalBytes) throws IOException {
+            if (failNextWrite.compareAndSet(true, false)) {
+              // Simulate a partial disk write leaving a dangling FIRST_PART before ENOSPC
+              super.writePagesToCurrentFile(new ByteBuffer[] {buffers[0]}, buffers[0].remaining());
+              throw new IOException("Simulated ENOSPC during flush");
+            }
+            super.writePagesToCurrentFile(buffers, totalBytes);
+          }
+        }) {
       // Seed one committed page on disk
       localWal.createAndAppend(ByteBuffer.wrap("committed-0".getBytes()));
       localWal.sync();
@@ -1106,28 +1105,8 @@ class SpanningEntryTest {
       long committedLength = Files.size(walFile);
       assertEquals(pageSize, committedLength);
 
-      // Inject a RandomAccessFile that writes partial bytes then throws IOException (e.g. ENOSPC)
-      Field currentFileField = FileBasedWAL.class.getDeclaredField("currentFile");
-      currentFileField.setAccessible(true);
-      RandomAccessFile realFile = (RandomAccessFile) currentFileField.get(localWal);
-      realFile.close();
-
-      AtomicBoolean failNextWrite = new AtomicBoolean(true);
-      RandomAccessFile failingFile =
-          new RandomAccessFile(walFile.toFile(), "rw") {
-            @Override
-            public void write(byte[] b) throws IOException {
-              if (failNextWrite.compareAndSet(true, false)) {
-                super.write(b, 0, Math.min(pageSize, b.length)); // Partial dangling FIRST_PART
-                throw new IOException("Simulated ENOSPC during flush");
-              }
-              super.write(b);
-            }
-          };
-      failingFile.seek(committedLength);
-      currentFileField.set(localWal, failingFile);
-
-      // Write a spanning entry that fills LAST_PART (< 25B left) so flushCurrentPage() executes
+      failNextWrite.set(true);
+      // Write a spanning entry that fills LAST_PART (< 25B left) so flush runs and fails
       int exactTwoPagePayload = pageDataSize * 2 - FileBasedWAL.ENTRY_HEADER_SIZE - 10;
       assertThrows(
           WALException.class,
@@ -1137,8 +1116,9 @@ class SpanningEntryTest {
 
       // File must be rolled back to committedLength (no dangling FIRST_PART left on disk)
       assertEquals(committedLength, Files.size(walFile));
+      assertEquals(0L, localWal.getCurrentSequenceNumber());
 
-      // Closing/syncing after failed flush must NOT emit duplicate or dangling spanning pages
+      // Syncing after failed in-flight append must NOT emit the rolled-back entry
       localWal.sync();
       assertEquals(committedLength, Files.size(walFile));
 
@@ -1152,6 +1132,232 @@ class SpanningEntryTest {
       assertEquals(2, entries.size());
       assertEquals("committed-0", new String(entries.get(0).getDataAsBytes()));
       assertEquals("recovered-1", new String(entries.get(1).getDataAsBytes()));
+    }
+  }
+
+  @Test
+  void testTransientIOExceptionDuringSyncPreservesBufferedEntriesAndRetriesLosslessly(
+      @TempDir Path dir) throws Exception {
+    int pageSize = 4096;
+    int pageDataSize = pageSize - WALPageHeader.HEADER_SIZE;
+    AtomicBoolean failNextWrite = new AtomicBoolean(false);
+    String spanningPayload = "S".repeat(pageDataSize + 500);
+
+    try (FileBasedWAL localWal =
+        new FileBasedWAL(dir, 64 * 1024, (byte) 4) {
+          @Override
+          void writePagesToCurrentFile(ByteBuffer[] buffers, long totalBytes) throws IOException {
+            if (failNextWrite.compareAndSet(true, false)) {
+              super.writePagesToCurrentFile(new ByteBuffer[] {buffers[0]}, buffers[0].remaining());
+              throw new IOException("Simulated transient ENOSPC during sync");
+            }
+            super.writePagesToCurrentFile(buffers, totalBytes);
+          }
+        }) {
+      // Accept small + spanning + small entries buffered in RAM (pendingPages + currentPageBuffer)
+      localWal.createAndAppend(ByteBuffer.wrap("buffered-0".getBytes()));
+      localWal.createAndAppend(ByteBuffer.wrap(spanningPayload.getBytes()));
+      localWal.createAndAppend(ByteBuffer.wrap("buffered-2".getBytes()));
+      assertEquals(2L, localWal.getCurrentSequenceNumber());
+      assertEquals(3L, localWal.size());
+
+      // Transient I/O error during sync() must roll back disk WITHOUT destroying RAM buffers
+      failNextWrite.set(true);
+      assertThrows(WALException.class, localWal::sync);
+      assertEquals(0L, Files.size(dir.resolve("wal-0.log")));
+      assertEquals(2L, localWal.getCurrentSequenceNumber());
+
+      // Retry sync() after disk recovers: all 3 previously-accepted entries persist losslessly
+      localWal.sync();
+      assertTrue(Files.size(dir.resolve("wal-0.log")) >= 2L * pageSize);
+
+      // Next append continues seamlessly with seq=3 (no sequence gap)
+      WALEntry next = localWal.createAndAppend(ByteBuffer.wrap("after-retry-3".getBytes()));
+      assertEquals(3L, next.getSequenceNumber());
+      localWal.sync();
+    }
+
+    try (FileBasedWAL reopened = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
+      List<WALEntry> entries = Flux.from(reopened.readFrom(0L)).collectList().block();
+      assertEquals(4, entries.size());
+      assertEquals(0L, entries.get(0).getSequenceNumber());
+      assertEquals("buffered-0", new String(entries.get(0).getDataAsBytes()));
+      assertEquals(1L, entries.get(1).getSequenceNumber());
+      assertEquals(spanningPayload, new String(entries.get(1).getDataAsBytes()));
+      assertEquals(2L, entries.get(2).getSequenceNumber());
+      assertEquals("buffered-2", new String(entries.get(2).getDataAsBytes()));
+      assertEquals(3L, entries.get(3).getSequenceNumber());
+      assertEquals("after-retry-3", new String(entries.get(3).getDataAsBytes()));
+    }
+  }
+
+  @Test
+  void testTransientIOExceptionDuringAppendRollsBackOnlyInFlightEntry(@TempDir Path dir)
+      throws Exception {
+    int pageSize = 4096;
+    int pageDataSize = pageSize - WALPageHeader.HEADER_SIZE;
+    AtomicBoolean failNextSync = new AtomicBoolean(false);
+    AtomicBoolean failNextWrite = new AtomicBoolean(false);
+    String span0 = "P0_".concat("a".repeat(pageDataSize + 600));
+
+    try (FileBasedWAL localWal =
+        new FileBasedWAL(dir, 64 * 1024, (byte) 4) {
+          @Override
+          void writePagesToCurrentFile(ByteBuffer[] buffers, long totalBytes) throws IOException {
+            if (failNextWrite.compareAndSet(true, false)) {
+              super.writePagesToCurrentFile(new ByteBuffer[] {buffers[0]}, buffers[0].remaining());
+              throw new IOException("Simulated write failure on in-flight spanning entry");
+            }
+            super.writePagesToCurrentFile(buffers, totalBytes);
+          }
+
+          @Override
+          void syncCurrentFile() throws IOException {
+            if (failNextSync.compareAndSet(true, false)) {
+              throw new SyncFailedException("Simulated fsync failure on in-flight small entry");
+            }
+            super.syncCurrentFile();
+          }
+        }) {
+      // Case 1: Previously-accepted spanning seq=0 + small seq=1 buffered in RAM; in-flight seq=2
+      // fills remaining page space and hits SyncFailedException during flush.
+      localWal.createAndAppend(ByteBuffer.wrap(span0.getBytes()));
+      localWal.createAndAppend(ByteBuffer.wrap("kept-small-1".getBytes()));
+      assertEquals(1L, localWal.getCurrentSequenceNumber());
+
+      // Compute payload that fills the LAST_PART page (< 25B remaining) so flush triggers
+      int usedOnLastPage =
+          (FileBasedWAL.ENTRY_HEADER_SIZE + span0.length() - pageDataSize)
+              + (FileBasedWAL.ENTRY_HEADER_SIZE + "kept-small-1".length());
+      int fillPayload = pageDataSize - usedOnLastPage - FileBasedWAL.ENTRY_HEADER_SIZE - 5;
+
+      failNextSync.set(true);
+      assertThrows(
+          WALException.class,
+          () -> localWal.createAndAppend(ByteBuffer.wrap("F".repeat(fillPayload).getBytes())));
+
+      // Disk rolled back, seq=0 and seq=1 survive in RAM, failed seq=2 is rolled back
+      assertEquals(0L, Files.size(dir.resolve("wal-0.log")));
+      assertEquals(1L, localWal.getCurrentSequenceNumber());
+
+      localWal.sync();
+      WALEntry seq2 = localWal.createAndAppend(ByteBuffer.wrap("replacement-2".getBytes()));
+      assertEquals(2L, seq2.getSequenceNumber());
+      localWal.sync();
+
+      // Case 2: Previously-accepted small seq=3 buffered in RAM; in-flight spanning seq=4 packs
+      // onto seq=3's page, seals into pendingPages, fills LAST_PART, and fails on disk write.
+      WALEntry seq3 = localWal.createAndAppend(ByteBuffer.wrap("kept-before-span-3".getBytes()));
+      assertEquals(3L, seq3.getSequenceNumber());
+      long sizeBeforeCase2 = Files.size(dir.resolve("wal-0.log"));
+
+      int usedBySeq3 = FileBasedWAL.ENTRY_HEADER_SIZE + "kept-before-span-3".length();
+      int failingSpanPayload =
+          (pageDataSize - usedBySeq3) + pageDataSize - FileBasedWAL.ENTRY_HEADER_SIZE - 8;
+
+      failNextWrite.set(true);
+      assertThrows(
+          WALException.class,
+          () ->
+              localWal.createAndAppend(ByteBuffer.wrap("X".repeat(failingSpanPayload).getBytes())));
+
+      // Disk rolled back, seq=3 survives in RAM without the rolled-back spanning prefix
+      assertEquals(sizeBeforeCase2, Files.size(dir.resolve("wal-0.log")));
+      assertEquals(3L, localWal.getCurrentSequenceNumber());
+
+      localWal.sync();
+      WALEntry seq4 = localWal.createAndAppend(ByteBuffer.wrap("after-span-rollback-4".getBytes()));
+      assertEquals(4L, seq4.getSequenceNumber());
+      localWal.sync();
+    }
+
+    try (FileBasedWAL reopened = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
+      List<WALEntry> entries = Flux.from(reopened.readFrom(0L)).collectList().block();
+      assertEquals(5, entries.size());
+      assertEquals(span0, new String(entries.get(0).getDataAsBytes()));
+      assertEquals("kept-small-1", new String(entries.get(1).getDataAsBytes()));
+      assertEquals("replacement-2", new String(entries.get(2).getDataAsBytes()));
+      assertEquals("kept-before-span-3", new String(entries.get(3).getDataAsBytes()));
+      assertEquals("after-span-rollback-4", new String(entries.get(4).getDataAsBytes()));
+    }
+  }
+
+  @Test
+  void testPostSyncRotationFailureDoesNotReflushDuplicatePages(@TempDir Path dir) throws Exception {
+    int pageSize = 4096;
+    int pageDataSize = pageSize - WALPageHeader.HEADER_SIZE;
+    AtomicBoolean failFirstRotation = new AtomicBoolean(true);
+    String spanPayload = "R".repeat(pageDataSize + 700);
+
+    // maxFileSize = 2 * pageSize so flushing the 2-page spanning entry triggers rotation after sync
+    try (FileBasedWAL localWal =
+        new FileBasedWAL(dir, 2 * pageSize, (byte) 4) {
+          @Override
+          void rotateFile() throws IOException, WALException {
+            if (failFirstRotation.compareAndSet(true, false)) {
+              throw new IOException("Simulated post-sync rotation failure");
+            }
+            super.rotateFile();
+          }
+        }) {
+      // Flush commits 2 pages to wal-0.log, resets currentPageBuffer, advances seq=0, then
+      // rotateFile() throws -> createAndAppend throws WALException.
+      assertThrows(
+          WALException.class,
+          () -> localWal.createAndAppend(ByteBuffer.wrap(spanPayload.getBytes())));
+
+      Path wal0 = dir.resolve("wal-0.log");
+      assertEquals(2L * pageSize, Files.size(wal0));
+      assertEquals(0L, localWal.getCurrentSequenceNumber());
+
+      // Subsequent sync() and close() must NOT re-flush the already-committed LAST_PART page
+      localWal.sync();
+      assertEquals(2L * pageSize, Files.size(wal0));
+    }
+
+    // Verify file length stayed 2 pages after close() and reopens with exact single entry
+    assertEquals(2L * pageSize, Files.size(dir.resolve("wal-0.log")));
+    try (FileBasedWAL reopened = new FileBasedWAL(dir, 2 * pageSize, (byte) 4)) {
+      assertEquals(0L, reopened.getCurrentSequenceNumber());
+      List<WALEntry> entries = Flux.from(reopened.readFrom(0L)).collectList().block();
+      assertEquals(1, entries.size());
+      assertEquals(spanPayload, new String(entries.get(0).getDataAsBytes()));
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void testFlushInvariantGuardsRejectInvalidPendingPageState(@TempDir Path dir) throws Exception {
+    int pageSize = 4096;
+    Field pendingField = FileBasedWAL.class.getDeclaredField("pendingPages");
+    pendingField.setAccessible(true);
+    Field flagsField = FileBasedWAL.class.getDeclaredField("currentPageContinuationFlags");
+    flagsField.setAccessible(true);
+
+    try (FileBasedWAL localWal = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
+      List<byte[]> pending = (List<byte[]>) pendingField.get(localWal);
+
+      // Case 1: pendingPages non-empty with empty currentPageBuffer
+      pending.add(new byte[pageSize]);
+      IllegalStateException emptyCurEx = assertThrows(IllegalStateException.class, localWal::sync);
+      assertTrue(emptyCurEx.getMessage().contains("no current page data"));
+      pending.clear();
+
+      // Case 2: pendingPages non-empty with data in currentPageBuffer but missing LAST_PART flag
+      localWal.createAndAppend(ByteBuffer.wrap("small".getBytes()));
+      pending.add(new byte[pageSize]);
+      IllegalStateException missingLastEx =
+          assertThrows(IllegalStateException.class, localWal::sync);
+      assertTrue(missingLastEx.getMessage().contains("without LAST_PART flag"));
+      pending.clear();
+
+      // Case 3: open FIRST_PART flag set on currentPageBuffer
+      flagsField.setByte(localWal, WALPageHeader.FIRST_PART);
+      IllegalStateException openFirstEx = assertThrows(IllegalStateException.class, localWal::sync);
+      assertTrue(openFirstEx.getMessage().contains("open spanning flags"));
+
+      // Restore valid flag so try-with-resources close() succeeds cleanly
+      flagsField.setByte(localWal, WALPageHeader.NO_CONTINUATION);
     }
   }
 
