@@ -66,5 +66,5 @@ Follow this procedure for **one** `ROADMAP.md` item per branch/PR. Always enforc
        [--conversation-id <id>]
      ```
    - Always fill out `.github/pull_request_template.md` completely (including `AI Agent / Model Used` as `<AI Agent tool> / <Exact model + reasoning/effort>`, honest compatibility checkboxes, and pasting the generated `<details>` metrics block into the **Development & Verification Metrics** section).
-   - If the user asked for unattended PR creation and `gh` is installed and authenticated: push the branch, open a PR via `gh pr create --body-file -`, and monitor `gh pr checks --watch` (`Java CI with Gradle`).
+   - If the user asked for unattended PR creation and `gh` is installed and authenticated: push the branch, open a PR via `gh pr create --label ai-generated --body-file -` (if creating from an external fork without label permissions, retry without `--label` and let the maintainer review workflow reconcile `ai-generated`), and monitor `gh pr checks --watch` (`Java CI with Gradle`).
    - Otherwise, do not push; provide the exact `git push -u origin <branch>` command, the ready-to-paste PR description (with metrics), and a concise summary of changes and verification results.
