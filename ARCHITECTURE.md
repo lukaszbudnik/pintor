@@ -21,7 +21,7 @@ WriteAheadLog (public interface, extends AutoCloseable)
       ├── WALEntry (public entry POJO + package-private deserializer)
       ├── WALMetrics (public AtomicLong operational counters)
       ├── FileRotationCallback (public @FunctionalInterface rotation hook)
-      ├── RangeQuery<T> (internal query helper; currently public — see ROADMAP §3.2)
+      ├── RangeQuery<T> (internal query helper; currently public — see ROADMAP §3.1)
       └── WALException (public checked exception)
 ```
 
@@ -41,7 +41,7 @@ WriteAheadLog (public interface, extends AutoCloseable)
 
 - **Default `maxFileSize`**: `64MB` (`64 * 1024 * 1024` bytes, stored as `int`).
 - **Configurable `pageSizeKB`**: `4`, `8` (default), `16`, `32`, or `64` KB. Every page in a WAL directory uses the same page size; opening an existing directory with a mismatched page size throws `WALException`.
-- A segment file can exceed `maxFileSize` to finish a spanning entry — rotation is never intended to split a single logical entry across two files.
+- A segment file can exceed `maxFileSize` to finish a spanning entry — single-file atomicity is enforced so a logical entry is never split across two files.
 
 ### Page Layout (`pageSize` bytes)
 
@@ -75,17 +75,19 @@ Notes on `WALPageHeader.deserialize()`:
 
 #### Continuation Flag Bits
 
-| Flag Constant | Value | Binary | Intended Meaning |
+| Flag Constant | Value | Binary | Meaning |
 |---|---|---|---|
 | `NO_CONTINUATION` | `0` | `000` | Page contains only complete entries |
-| `FIRST_PART` | `1` | `001` | Page contains the start of a spanning entry |
-| `MIDDLE_PART` | `2` | `010` | Page contains a middle slice of a spanning entry |
-| `LAST_PART` | `4` | `100` | Page contains the final slice of a spanning entry |
+| `FIRST_PART` | `1` | `001` | Page contains optional complete entries followed by the start of a spanning entry |
+| `MIDDLE_PART` | `2` | `010` | Page contains a full-page middle continuation slice of a spanning entry |
+| `LAST_PART` | `4` | `100` | Page contains the final slice of a spanning entry, optionally followed by complete entries |
 | `FIRST_PART \| LAST_PART` | `5` | `101` | Page carries `LAST_PART` of a previous spanning entry, optional complete entries, and `FIRST_PART` of the next spanning entry |
+
+Any continuation flag bit outside `0x07` or any invalid `MIDDLE_PART` combination (such as `FIRST_PART | MIDDLE_PART` or `MIDDLE_PART | LAST_PART`) is rejected on read with `WALException`.
 
 ### Entry Framing (Variable Length: `25 + dataLength` bytes)
 
-Entries are serialized big-endian by `FileBasedWAL.serializeEntry()` and deserialized by `WALEntry.deserialize()`:
+Entries are serialized big-endian by `FileBasedWAL.serializeEntry()` and deserialized by `WALEntry.deserialize(byte[], int, int)` (complete entries, copying payload out of the reusable page scratch buffer) or `WALEntry.deserializeOwned(byte[])` (spanning entries, slicing the owned reassembly buffer zero-copy into a read-only `ByteBuffer`):
 
 ```
 +---------------------------------------------------+
@@ -103,7 +105,8 @@ Entries are serialized big-endian by `FileBasedWAL.serializeEntry()` and deseria
 Implementation notes:
 - `CHECKPOINT_ENTRY = 2` is declared as a constant in `FileBasedWAL`, but nothing currently writes it and `WALEntry.deserialize()` ignores `entryType` ([ROADMAP.md §3.2](ROADMAP.md#32-non-blocking-file-rotation-callbacks--checkpoint-entry-decision-)).
 - Both `WALEntry`'s constructor and `serializeEntry()` currently call `duplicate.rewind()`, so input `ByteBuffer`s are read from index `0` rather than the caller's `position()` ([ROADMAP.md §1.5](ROADMAP.md#15-fix-bytebuffer-slicing-empty-payloads-input-validation-and-batch-atomicity-)).
-- On deserialization, `dataLength == 0` maps to `null` (`dataLength > 0 ? ByteBuffer.wrap(entryData) : null`).
+- `WALEntry.deserializeInternal()` validates length bounds in an overflow-safe manner (`buffer.remaining() - 4 < dataLength`) and verifies CRC32 directly over the input byte slice before allocating or exposing the payload.
+- On deserialization, `dataLength == 0` maps to `null`; non-empty payloads are wrapped in a read-only `ByteBuffer` (`hasArray() == false`).
 - Timestamps are persisted as epoch milliseconds, whereas newly constructed in-memory `WALEntry` objects retain `Instant.now()` nanosecond precision until reloaded from disk ([ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)).
 
 ---
@@ -116,19 +119,21 @@ Implementation notes:
 
 ```mermaid
 flowchart TD
-    A["writeEntry(entry)"] --> B{"entrySize <= currentPage.remaining()?"}
-    B -->|Yes| C["Append to currentPageBuffer"]
+    A["createAndAppend / Batch"] --> B{"entrySize <= currentPage.remaining()?"}
+    B -->|Yes| C["writeEntryToCurrentPage()<br/>(with PageStateSnapshot rollback)"]
     C --> D{"remaining < 25 bytes?"}
-    D -->|Yes| E["flushCurrentPage() + initializeNewPage()"]
+    D -->|Yes| E["flushBufferedPagesToDisk()<br/>+ resetCurrentPageBuffer()"]
     D -->|No| F["Stay buffered in memory"]
     B -->|No| G{"entrySize <= pageDataSize?"}
-    G -->|Yes| H["Flush non-empty page, init new page,<br/>append entry"]
-    G -->|No| I["Spanning entry path:<br/>writeSpanningEntry()"]
+    G -->|Yes| H["flushCurrentPage() (resets + rotates if needed)<br/>then writeEntryToCurrentPage()"]
+    G -->|No| I["writeSpanningEntry()<br/>(with PageStateSnapshot rollback)"]
+    E --> J["Advance currentSequenceNumber<br/>then rotateIfNeeded()"]
+    I --> J
 ```
 
 ### When Pages Flush to Disk
 
-`flushCurrentPage()` stamps the 45-byte header (using `currentPageContinuationFlags`) into bytes `0..44` of `currentPageBuffer`, writes any sealed `pendingPages` followed by `currentPageBuffer` to `currentFile` via non-interruptible `RandomAccessFile.write(byte[], int, int)`, immediately calls `currentFile.getFD().sync()`, clears `pendingPages` and resets `currentPageBuffer` (reusing its backing array), and then triggers rotation if `currentFileLength >= maxFileSize`.
+`flushCurrentPage()` stamps the 45-byte header (using `currentPageContinuationFlags`) into bytes `0..44` of `currentPageBuffer`, writes any sealed `pendingPages` followed by `currentPageBuffer` to `currentFile` via non-interruptible `RandomAccessFile.write(byte[], int, int)` (direct zero-copy write for single-page flushes; single contiguous `byte[]` write for multi-page spanning flushes), immediately calls `currentFile.getFD().sync()`, clears `pendingPages`, updates `currentFileLength`, and resets `currentPageBuffer` (reusing its backing array), and then triggers rotation if `currentFileLength >= maxFileSize`.
 
 Flushes are triggered when:
 1. Remaining space in `currentPageBuffer` drops below `ENTRY_HEADER_SIZE` (25 bytes).
@@ -140,6 +145,16 @@ Flushes are triggered when:
 7. `close()` is called.
 
 Because `createAndAppend()` and `createAndAppendBatch()` do not call `sync()` unless a page or pending spanning batch flushes, writes are **buffered in memory** until one of the triggers above fires.
+
+### Error-Handling, Interruption & Rollback Invariants
+
+These write-path invariants are verified by fault-injection tests in `SpanningEntryTest` (using package-private hooks `writePagesToCurrentFile`, `syncCurrentFile`, `rotateFile`, and `openCurrentFile` without reflection):
+
+- **Non-interruptible writes & concurrent-read atomicity:** `writePagesToCurrentFile()` intentionally uses `RandomAccessFile.write(byte[], int, int)` instead of `FileChannel.write(...)` so an interrupted thread (`Thread.currentThread().isInterrupted()`) never triggers `ClosedByInterruptException` and poisons the shared WAL file descriptor across threads. Multi-page spanning flushes copy into a single contiguous `byte[]` (for batches `<= Integer.MAX_VALUE - 8`) so concurrent readers observe either the pre-flush file length or the complete `FIRST_PART`..`LAST_PART` sequence atomically.
+- **Single `fsync` per flush:** `flushCurrentPage()` returns `boolean flushed`; `sync()` and `close()` only issue a standalone `syncCurrentFile()` when no buffered pages were flushed, and `rotateFile()` relies on the preceding synced flush rather than calling `fsync` a second time.
+- **Lossless recovery on transient `IOException`:** If disk write or `fsync` fails in `flushBufferedPagesToDisk()`, the file is truncated and repositioned back to `filePositionBefore` (`setLength` + `seek`) and `currentFileLength` is restored, while `pendingPages` and `currentPageBuffer` remain intact so previously accepted entries persist losslessly on `sync()` retry. `writeEntryToCurrentPage()` and `writeSpanningEntry()` snapshot page state via the private Java 25 `PageStateSnapshot` record and roll back only the failed in-flight entry's mutations.
+- **Post-sync buffer reset & fail-fast rotation state:** `pendingPages.clear()`, `currentFileLength`, `metrics.incrementPagesWritten()`, and `resetCurrentPageBuffer()` all run immediately after `fsync` and **before** `rotateFile()`, so a rotation failure can never leave already-flushed pages in `currentPageBuffer` to be re-flushed on `sync()` / `close()`. `currentFileIndex` and `walFiles` only update once `openCurrentFile(nextFileIndex)` succeeds; if opening the replacement segment fails, `currentFile` remains `null` and `ensureActiveFileOpen()` fails fast with `WALException` on subsequent `createAndAppend()`, `createAndAppendBatch()`, `sync()`, `truncate()`, `readFrom()`/`readRange()`, and `close()` calls.
+- **Flush invariant guards:** `flushBufferedPagesToDisk()` throws `IllegalStateException` if invoked with non-empty `pendingPages` and empty `currentPageBuffer`, with open `FIRST_PART`/`MIDDLE_PART` flags, or with non-empty `pendingPages` missing `LAST_PART`.
 
 ### Spanning Entries & Mixed-Page Packing
 
@@ -167,14 +182,15 @@ sequenceDiagram
     participant FS as FileSystem
     participant CB as FileRotationCallback
 
-    W->>WAL: flushCurrentPage()
-    WAL->>FS: write(page) + fd.sync()
-    WAL->>WAL: !spanningEntryOpen && fileSize >= maxFileSize?
+    W->>WAL: flushBufferedPagesToDisk()
+    WAL->>FS: write(pages) + fd.sync()
+    WAL->>WAL: pendingPages.clear() + resetCurrentPageBuffer()
+    WAL->>WAL: currentFileLength >= maxFileSize?
     WAL->>FS: read first & last page headers (if callback != null)
-    WAL->>FS: close current wal-N.log
+    WAL->>FS: close current wal-N.log (currentFile = null)
     WAL->>CB: onFileRotated(firstSeq, firstTs, lastSeq, lastTs, path)
     Note right of CB: Runs synchronously under writeLock!
-    WAL->>FS: open wal-(N+1).log + initializeNewPage()
+    WAL->>FS: openCurrentFile(N+1) -> update currentFileIndex & walFiles
 ```
 
 - Callback exceptions are caught and logged at `WARN` level so rotation continues.
@@ -219,7 +235,7 @@ On construction, `FileBasedWAL.initialize()`:
    - If the newest file has `fileSize == 0`, sets `currentSequenceNumber = -1` (known bug if a crash occurs right after rotation created a new empty file — [ROADMAP.md §1.4](ROADMAP.md#14-crash-safe-recovery--exclusive-directory-locking-)).
    - If `fileSize >= pageSize && fileSize % pageSize == 0`, seeks directly to `fileSize - pageSize` (`O(1)`), deserializes the 45-byte `WALPageHeader` (validating magic number and header CRC32), verifies `header.getPageSizeKB() == pageSizeKB`, and restores `currentSequenceNumber = header.getLastSequence()`.
    - If the file is not page-aligned (e.g., partial/torn page write during a crash), throws `WALException("WAL file error: File is not page-aligned.")` ([ROADMAP.md §1.4](ROADMAP.md#14-crash-safe-recovery--exclusive-directory-locking-)).
-3. Opens `wal-{currentFileIndex}.log` in `"rw"` mode, seeks to end of file, and initializes an empty in-memory page buffer.
+3. Opens `wal-{currentFileIndex}.log` in `"rw"` mode, seeks to end of file, initializes `currentFileLength` from the file's length, and prepares an empty in-memory page buffer.
 
 ---
 
@@ -265,6 +281,7 @@ Counters accumulate over the lifetime of a `FileBasedWAL` instance and are not r
 - Both Pintor `1.0.0` and `1.1.0` write **storage format version `1`** (`WALPageHeader.STORAGE_FORMAT_VERSION = 1`).
 - Compatibility fixtures generated by `1.0.0` live under `src/test/resources/v1-wal-files/` (`small-entries`, `large-entries`, `spanning-entries`, `mixed-workload`, `multiple-files`) and are verified by `BackwardCompatibilityTest`.
 - Note: the immutable `1.0.0` `spanning-entries` and `mixed-workload` fixtures contain trailing small entries that were corrupted at write time by Pintor `1.0.0`'s stale-`LAST_PART`-buffer bug; the reader preserves backward compatibility with those legacy `NO_CONTINUATION` pages while newly written files pack trailing entries cleanly.
+- Legacy released `1.1.0` files can also contain a duplicate stale `LAST_PART` page immediately after a completed `LAST_PART` page with matching `firstSequence`; `SpanningReadState.isLegacyV110DuplicateLastPart()` logs a `WARN` and safely skips those legacy duplicate pages while still rejecting genuine orphan `LAST_PART` corruption.
 
 ---
 

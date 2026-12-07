@@ -85,7 +85,7 @@ When a PR receives review comments or requested changes (from a human maintainer
      ```
 
 3. **Implement fixes, add regression tests, and re-verify**
-   - Address every blocking (`[P0]`) finding first, then any relevant improvement guidelines, preserving backward compatibility (`AGENTS.md`).
+   - Address every blocking (`[P0]`) finding first with the smallest safe, well-tested fix, preserving backward compatibility (`AGENTS.md`). Only apply optional/nice-to-have improvements when they clearly reduce risk — avoid speculative refactors during rework rounds that expand blast radius and trigger avoidable rework loops.
    - Add targeted JUnit regression tests covering every raised finding.
    - Run all mandatory verification gates wrapped in `collect_dev_metrics.py run -- ...` (`spotlessApply` if needed, `spotlessCheck`, `build`, and `performanceTest` if hot paths changed) and update `README.md` / `ARCHITECTURE.md` / `ROADMAP.md` if behavior or design notes changed.
 
