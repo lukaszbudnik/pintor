@@ -128,12 +128,12 @@ flowchart TD
 
 ### When Pages Flush to Disk
 
-`flushCurrentPage()` writes the header (using `currentPageContinuationFlags`) into bytes `0..44` of the `pageSize` backing array, writes the **entire** `pageSize` array to `currentFile`, immediately calls `currentFile.getFD().sync()`, triggers rotation if eligible, and always resets `currentPageBuffer` to a clean page afterwards.
+`flushCurrentPage()` stamps the 45-byte header (using `currentPageContinuationFlags`) into bytes `0..44` of `currentPageBuffer`, writes any sealed `pendingPages` followed by `currentPageBuffer` to `currentFile` via gathering `FileChannel.write(ByteBuffer[])`, immediately calls `currentFile.getFD().sync()`, clears `pendingPages` and resets `currentPageBuffer` (reusing its backing array), and then triggers rotation if `currentFileLength >= maxFileSize`.
 
 Flushes are triggered when:
 1. Remaining space in `currentPageBuffer` drops below `ENTRY_HEADER_SIZE` (25 bytes).
 2. An entry fits in an empty page (`<= pageDataSize`) but not in the current page.
-3. A spanning entry completes a `LAST_PART` page with `< 25` bytes left, `currentFile.length() + pendingBytes + pageSize >= maxFileSize`, or `pendingBytes >= 1MB`.
+3. A spanning entry completes a `LAST_PART` page with `< 25` bytes left, `currentFileLength + pendingBytes + pageSize >= maxFileSize`, or `pendingBytes >= 1MB`.
 4. `sync()` is called explicitly.
 5. Any `readFrom()` or `readRange()` subscription starts (calls `sync()` before reading).
 6. `truncate()` is called (flushes buffered pages before evaluating segment sequences).
@@ -195,7 +195,7 @@ When subscribed:
 3. **Level 2 — Page iteration within overlapping files (`emitEntriesFromFile`):**
    - **Currently linear `O(pages)`:** loops `offset = 0; offset + 45 <= fileSize; offset += pageSize`, reading and validating every 45-byte page header in the file.
    - For non-spanning pages (`NO_CONTINUATION`), skips reading the page body unless `query.headerOverlapsRange(header)` is true.
-   - For spanning and mixed pages, `SpanningReadState` tracks exact spanning byte boundaries (`25 + dataLength` from `FIRST_PART`), processes `LAST_PART` before complete entries and any trailing `FIRST_PART`, filters mixed-page spanning entries via `RangeQuery.headerEndInRange(header)`, skips disk reads on out-of-range `MIDDLE_PART` and pure `LAST_PART` pages, allocates an exact-sized `byte[]` reassembly buffer only when `totalEntrySize <= maxRemainingPayloadBytes` (zero allocation on forged/truncated headers), reuses page/header scratch buffers with slice-based `WALEntry.deserialize(byte[], int, int)`, and deserializes/CRC-validates overlapping spanning entries on `LAST_PART`.
+   - For spanning and mixed pages, `SpanningReadState` tracks exact spanning byte boundaries (`25 + dataLength` from `FIRST_PART`), processes `LAST_PART` before complete entries and any trailing `FIRST_PART`, filters mixed-page spanning entries via `RangeQuery.headerEndInRange(header)`, skips disk reads on out-of-range `MIDDLE_PART` and pure `LAST_PART` pages, allocates an exact-sized `byte[]` reassembly buffer only when `totalEntrySize <= maxRemainingPayloadBytes` (zero allocation on forged/truncated headers), slices spanning payloads zero-copy via `WALEntry.deserializeOwned(byte[])`, allocates `pageScratch` lazily while avoiding redundant sequential `seek()` calls, and deserializes/CRC-validates overlapping complete entries via slice-based `WALEntry.deserialize(byte[], int, int)`.
    - Page-level binary search is **not yet implemented** ([ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)).
 4. **Streaming & backpressure:**
    - Entries are emitted synchronously in a tight loop inside `Flux.create(..., BUFFER)`. Downstream `request(n)` backpressure does not throttle disk I/O; excess entries are buffered in heap memory ([ROADMAP.md §2.2](ROADMAP.md#22-honor-reactive-streams-backpressure-in-readrange--readfrom-)).
@@ -241,7 +241,7 @@ On construction, `FileBasedWAL.initialize()`:
 - **Currently unguarded (known gaps tracked in [ROADMAP.md §1.2](ROADMAP.md#12-fix-read-concurrency-visibility-size-and-post-close-safety-)):**
   - `readRange()` and `findOverlappingFiles()` do **not** acquire `lock.readLock()` while reading the non-thread-safe `TreeMap walFiles` or opening files, which can race with `rotateFile()` and `truncate()`.
   - `currentSequenceNumber` is a plain non-`volatile` `long` read without locking in `getCurrentSequenceNumber()`, `getNextSequenceNumber()`, `size()`, and `isEmpty()`.
-  - No closed-state check guards calls after `close()`.
+  - Write-locked operations (`createAndAppend()`, `createAndAppendBatch()`, `sync()`, `truncate()`, and `readRange()`/`readFrom()` via pre-read `sync()`) reject calls after `close()` or a failed rotation with `WALException`; read-only accessors (`getCurrentSequenceNumber()`, `getNextSequenceNumber()`, `size()`, `isEmpty()`, `getMetrics()`) remain unguarded until [ROADMAP.md §1.2](ROADMAP.md#12-fix-read-concurrency-visibility-size-and-post-close-safety-).
   - No OS file lock prevents two JVM processes/instances from opening the same directory simultaneously ([ROADMAP.md §1.4](ROADMAP.md#14-crash-safe-recovery--exclusive-directory-locking-)).
 
 ---

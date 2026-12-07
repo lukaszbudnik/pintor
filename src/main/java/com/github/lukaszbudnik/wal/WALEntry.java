@@ -19,25 +19,25 @@ public class WALEntry {
   private final ByteBuffer data;
 
   WALEntry(long sequenceNumber, Instant timestamp, ByteBuffer data) {
+    this(sequenceNumber, timestamp, data, true);
+  }
+
+  private WALEntry(long sequenceNumber, Instant timestamp, ByteBuffer data, boolean copyData) {
     this.sequenceNumber = sequenceNumber;
     this.timestamp = timestamp;
 
-    // Create a defensive copy of the data
-    if (data != null) {
+    if (data == null) {
+      this.data = null;
+    } else if (copyData) {
+      // Create a defensive copy of the data
       ByteBuffer duplicate = data.duplicate();
       duplicate.rewind();
       byte[] bytes = new byte[duplicate.remaining()];
       duplicate.get(bytes);
       this.data = ByteBuffer.wrap(bytes).asReadOnlyBuffer();
     } else {
-      this.data = null;
+      this.data = data;
     }
-  }
-
-  private WALEntry(long sequenceNumber, Instant timestamp, byte[] ownedBytes) {
-    this.sequenceNumber = sequenceNumber;
-    this.timestamp = timestamp;
-    this.data = ownedBytes != null ? ByteBuffer.wrap(ownedBytes).asReadOnlyBuffer() : null;
   }
 
   // Getters
@@ -97,6 +97,24 @@ public class WALEntry {
    * @throws WALException if the data is invalid or CRC32 validation fails
    */
   static WALEntry deserialize(byte[] data, int offset, int length) throws WALException {
+    return deserializeInternal(data, offset, length, true);
+  }
+
+  /**
+   * Deserialize a WAL entry from a caller-owned buffer with CRC32 validation, slicing the payload
+   * in place without allocating or copying a second payload array. Callers must not mutate {@code
+   * data} after calling this method.
+   *
+   * @param data the caller-owned serialized entry bytes
+   * @return the deserialized WAL entry
+   * @throws WALException if the data is invalid or CRC32 validation fails
+   */
+  static WALEntry deserializeOwned(byte[] data) throws WALException {
+    return deserializeInternal(data, 0, data.length, false);
+  }
+
+  private static WALEntry deserializeInternal(
+      byte[] data, int offset, int length, boolean copyPayload) throws WALException {
     if (length < FileBasedWAL.ENTRY_HEADER_SIZE) { // Minimum size: 1+8+8+4+4 bytes
       throw new WALException("Invalid entry data: too short");
     }
@@ -116,7 +134,7 @@ public class WALEntry {
       throw new WALException("Invalid entry data: invalid data length");
     }
 
-    // Validate CRC32 directly over the input slice before allocating the payload array
+    // Validate CRC32 directly over the input slice before exposing the payload
     int storedCrc = buffer.getInt(offset + headerPrefixLength + dataLength);
     CRC32 crc = new CRC32();
     crc.update(data, offset, headerPrefixLength + dataLength);
@@ -125,13 +143,21 @@ public class WALEntry {
       throw new WALException("Entry CRC32 validation failed for sequence " + sequenceNumber);
     }
 
-    // Allocate payload once and wrap directly without a second defensive copy
-    byte[] entryData = null;
+    ByteBuffer payloadBuffer = null;
     if (dataLength > 0) {
-      entryData = new byte[dataLength];
-      buffer.get(entryData);
+      if (copyPayload) {
+        byte[] entryData = new byte[dataLength];
+        buffer.get(entryData);
+        payloadBuffer = ByteBuffer.wrap(entryData).asReadOnlyBuffer();
+      } else {
+        payloadBuffer =
+            ByteBuffer.wrap(data, offset + headerPrefixLength, dataLength)
+                .slice()
+                .asReadOnlyBuffer();
+      }
     }
-    return new WALEntry(sequenceNumber, Instant.ofEpochMilli(timestampMillis), entryData);
+    return new WALEntry(
+        sequenceNumber, Instant.ofEpochMilli(timestampMillis), payloadBuffer, false);
   }
 
   @Override

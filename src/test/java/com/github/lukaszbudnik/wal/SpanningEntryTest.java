@@ -1420,4 +1420,150 @@ class SpanningEntryTest {
           .verify();
     }
   }
+
+  @Test
+  void testFailedRotationOpenDoesNotAdvanceFileIndexOrSilentlyDropEntries(@TempDir Path dir)
+      throws Exception {
+    int pageSize = 4096;
+    int pageDataSize = pageSize - WALPageHeader.HEADER_SIZE;
+    String spanPayload = "O".repeat(pageDataSize + 700);
+    Field currentFileIndexField = FileBasedWAL.class.getDeclaredField("currentFileIndex");
+    currentFileIndexField.setAccessible(true);
+
+    FileBasedWAL localWal =
+        new FileBasedWAL(dir, 2 * pageSize, (byte) 4) {
+          @Override
+          void openCurrentFile(int targetFileIndex) throws IOException {
+            if (targetFileIndex == 1) {
+              throw new IOException("Simulated EMFILE opening replacement segment");
+            }
+            super.openCurrentFile(targetFileIndex);
+          }
+        };
+
+    // Flush commits 2-page spanning entry to wal-0.log, advances seq=0, closes wal-0.log, then
+    // openCurrentFile(1) throws -> createAndAppend throws WALException.
+    assertThrows(
+        WALException.class,
+        () -> localWal.createAndAppend(ByteBuffer.wrap(spanPayload.getBytes())));
+
+    assertEquals(0L, localWal.getCurrentSequenceNumber());
+    assertEquals(
+        0,
+        currentFileIndexField.getInt(localWal),
+        "currentFileIndex must not advance when opening the replacement segment fails");
+    assertFalse(Files.exists(dir.resolve("wal-1.log")));
+
+    // Subsequent writes, sync, read, truncate, and close must all fail loudly with WALException
+    // instead of silently buffering or dropping entries.
+    assertThrows(
+        WALException.class,
+        () -> localWal.createAndAppend(ByteBuffer.wrap("must-not-buffer".getBytes())));
+    assertEquals(0L, localWal.getCurrentSequenceNumber());
+
+    assertThrows(
+        WALException.class,
+        () ->
+            localWal.createAndAppendBatch(
+                List.of(ByteBuffer.wrap("batch-must-not-buffer".getBytes()))));
+    assertEquals(0L, localWal.getCurrentSequenceNumber());
+
+    assertThrows(WALException.class, localWal::sync);
+    Exception readEx =
+        assertThrows(Exception.class, () -> Flux.from(localWal.readFrom(0L)).collectList().block());
+    assertInstanceOf(WALException.class, Exceptions.unwrap(readEx));
+
+    assertThrows(WALException.class, () -> localWal.truncate(1L));
+    assertThrows(WALException.class, localWal::close);
+    // Second close() is idempotent once marked closed
+    assertDoesNotThrow(localWal::close);
+
+    // Reopening from disk recovers committed wal-0.log cleanly with exact spanning entry
+    try (FileBasedWAL reopened = new FileBasedWAL(dir, 2 * pageSize, (byte) 4)) {
+      assertEquals(0L, reopened.getCurrentSequenceNumber());
+      List<WALEntry> entries = Flux.from(reopened.readFrom(0L)).collectList().block();
+      assertEquals(1, entries.size());
+      assertEquals(spanPayload, new String(entries.get(0).getDataAsBytes()));
+    }
+  }
+
+  @Test
+  void testSyncAndRotationAvoidRedundantFsyncs(@TempDir Path dir) throws Exception {
+    int pageSize = 4096;
+    int pageDataSize = pageSize - WALPageHeader.HEADER_SIZE;
+    AtomicInteger syncCalls = new AtomicInteger(0);
+    AtomicInteger rotationCallbacks = new AtomicInteger(0);
+
+    try (FileBasedWAL localWal =
+        new FileBasedWAL(
+            dir,
+            2 * pageSize,
+            (byte) 4,
+            (firstSeq, firstTs, lastSeq, lastTs, path) -> rotationCallbacks.incrementAndGet()) {
+          @Override
+          void syncCurrentFile() throws IOException {
+            syncCalls.incrementAndGet();
+            super.syncCurrentFile();
+          }
+        }) {
+      localWal.createAndAppend(ByteBuffer.wrap("single-fsync".getBytes()));
+      localWal.sync();
+      assertEquals(1, syncCalls.get(), "Non-empty sync() should fsync once, not twice");
+
+      localWal.sync();
+      assertEquals(2, syncCalls.get(), "Empty sync() should still fsync explicitly");
+
+      // Spanning entry triggers flush + rotation with callback: still only 1 fsync
+      localWal.createAndAppend(ByteBuffer.wrap("S".repeat(pageDataSize + 600).getBytes()));
+      assertEquals(1, rotationCallbacks.get());
+      assertEquals(
+          3, syncCalls.get(), "Rotation after synced flush should not issue a redundant fsync");
+    }
+  }
+
+  @Test
+  void testWALEntryDeserializeOwnedZeroCopyPayloadSemantics(@TempDir Path dir) throws Exception {
+    int pageDataSize = 4096 - WALPageHeader.HEADER_SIZE;
+    String payload = "Z".repeat(pageDataSize * 2 + 123);
+
+    try (FileBasedWAL localWal = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
+      WALEntry appended = localWal.createAndAppend(ByteBuffer.wrap(payload.getBytes()));
+      localWal.sync();
+
+      List<WALEntry> read = Flux.from(localWal.readFrom(0L)).collectList().block();
+      assertEquals(1, read.size());
+      WALEntry spanningRead = read.get(0);
+      assertTrue(spanningRead.getData().isReadOnly());
+      assertFalse(spanningRead.getData().hasArray());
+      assertEquals(appended.getSequenceNumber(), spanningRead.getSequenceNumber());
+      assertEquals(
+          appended.getTimestamp().toEpochMilli(), spanningRead.getTimestamp().toEpochMilli());
+      assertEquals(appended.getData(), spanningRead.getData());
+      assertEquals(payload, new String(spanningRead.getDataAsBytes()));
+    }
+
+    // Verify deserializeOwned() directly against deserialize() for both valid and corrupted buffers
+    byte[] raw = new byte[FileBasedWAL.ENTRY_HEADER_SIZE + 5];
+    ByteBuffer buf = ByteBuffer.wrap(raw);
+    buf.put(FileBasedWAL.DATA_ENTRY);
+    buf.putLong(7L);
+    buf.putLong(1_700_000_000_000L);
+    buf.putInt(5);
+    buf.put("hello".getBytes());
+    java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+    crc.update(raw, 0, raw.length - 4);
+    buf.putInt((int) crc.getValue());
+
+    WALEntry copied = WALEntry.deserialize(raw);
+    WALEntry owned = WALEntry.deserializeOwned(raw.clone());
+    assertEquals(copied, owned);
+    assertEquals(copied.hashCode(), owned.hashCode());
+    assertEquals("hello", new String(owned.getDataAsBytes()));
+    assertTrue(owned.getData().isReadOnly());
+    assertFalse(owned.getData().hasArray());
+
+    byte[] bad = raw.clone();
+    bad[FileBasedWAL.ENTRY_HEADER_SIZE - 4] ^= 0x01;
+    assertThrows(WALException.class, () -> WALEntry.deserializeOwned(bad));
+  }
 }
