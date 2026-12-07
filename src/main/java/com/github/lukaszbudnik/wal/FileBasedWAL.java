@@ -639,9 +639,10 @@ public class FileBasedWAL implements WriteAheadLog {
 
   /**
    * Flush any sealed {@link #pendingPages} followed by {@link #currentPageBuffer} to disk via
-   * gathering I/O + fsync (rolling back partial disk writes on {@link IOException} while preserving
-   * previously-accepted buffered pages in RAM), reset to a clean page buffer immediately after
-   * fsync, and trigger file rotation when eligible.
+   * non-interruptible {@link RandomAccessFile#write(byte[], int, int)} + fsync (rolling back
+   * partial disk writes on {@link IOException} while preserving previously-accepted buffered pages
+   * in RAM), reset to a clean page buffer immediately after fsync, and trigger file rotation when
+   * eligible.
    *
    * @return {@code true} if buffered pages were flushed and fsynced to disk
    */
@@ -736,19 +737,42 @@ public class FileBasedWAL implements WriteAheadLog {
   }
 
   // Package-private I/O hooks to support deterministic failure-injection tests without reflection.
+  // Uses non-interruptible RandomAccessFile.write(...) instead of FileChannel so an interrupted
+  // caller never triggers ClosedByInterruptException and poisons the shared FD, while issuing a
+  // single contiguous write for multi-page spanning flushes so concurrent readers never observe
+  // a partial FIRST_PART prefix mid-flush.
   void writePagesToCurrentFile(ByteBuffer[] buffers, long totalBytes) throws IOException {
-    var channel = currentFile.getChannel();
-    long remaining = totalBytes;
-    int offset = 0;
-    while (remaining > 0) {
-      while (offset < buffers.length && !buffers[offset].hasRemaining()) {
-        offset++;
+    if (buffers.length == 1) {
+      ByteBuffer buf = buffers[0];
+      int len = buf.remaining();
+      if (len > 0) {
+        currentFile.write(buf.array(), buf.arrayOffset() + buf.position(), len);
+        buf.position(buf.limit());
       }
-      long written = channel.write(buffers, offset, buffers.length - offset);
-      if (written <= 0) {
-        throw new IOException("Failed to make progress writing WAL pages");
+      return;
+    }
+
+    if (totalBytes <= Integer.MAX_VALUE - 8) {
+      byte[] batch = new byte[(int) totalBytes];
+      int offset = 0;
+      for (ByteBuffer buf : buffers) {
+        int len = buf.remaining();
+        if (len > 0) {
+          System.arraycopy(buf.array(), buf.arrayOffset() + buf.position(), batch, offset, len);
+          buf.position(buf.limit());
+          offset += len;
+        }
       }
-      remaining -= written;
+      currentFile.write(batch, 0, offset);
+      return;
+    }
+
+    for (ByteBuffer buf : buffers) {
+      int len = buf.remaining();
+      if (len > 0) {
+        currentFile.write(buf.array(), buf.arrayOffset() + buf.position(), len);
+        buf.position(buf.limit());
+      }
     }
   }
 

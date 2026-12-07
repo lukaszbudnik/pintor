@@ -1566,4 +1566,68 @@ class SpanningEntryTest {
     bad[FileBasedWAL.ENTRY_HEADER_SIZE - 4] ^= 0x01;
     assertThrows(WALException.class, () -> WALEntry.deserializeOwned(bad));
   }
+
+  @Test
+  void testInterruptedThreadAppendSyncAndCloseDoNotPoisonSharedWal(@TempDir Path dir)
+      throws Exception {
+    int pageDataSize = 4096 - WALPageHeader.HEADER_SIZE;
+    String span0 = "I0_".concat("a".repeat(pageDataSize + 500));
+    String span2 = "I2_".concat("b".repeat(pageDataSize * 2 - FileBasedWAL.ENTRY_HEADER_SIZE - 10));
+
+    FileBasedWAL sharedWal = new FileBasedWAL(dir, 64 * 1024, (byte) 4);
+    try {
+      // Buffer spanning + small entry on healthy thread
+      sharedWal.createAndAppend(ByteBuffer.wrap(span0.getBytes()));
+      sharedWal.createAndAppend(ByteBuffer.wrap("healthy-1".getBytes()));
+
+      // Interrupted worker thread flushes via spanning append and sync() without closing shared FD
+      ExecutorService executor = Executors.newSingleThreadExecutor();
+      try {
+        Future<Boolean> workerResult =
+            executor.submit(
+                () -> {
+                  Thread.currentThread().interrupt();
+                  try {
+                    sharedWal.createAndAppend(ByteBuffer.wrap(span2.getBytes()));
+                    sharedWal.createAndAppend(ByteBuffer.wrap("interrupted-3".getBytes()));
+                    sharedWal.sync();
+                    return Thread.currentThread().isInterrupted();
+                  } finally {
+                    Thread.interrupted(); // Clear worker interrupt flag before pool shutdown
+                  }
+                });
+        assertTrue(workerResult.get(10, TimeUnit.SECONDS));
+      } finally {
+        executor.shutdownNow();
+      }
+
+      // Healthy thread must still append and sync cleanly after interrupted worker's writes
+      sharedWal.createAndAppend(ByteBuffer.wrap("healthy-4".getBytes()));
+      sharedWal.sync();
+
+      // Calling append() + close() with interrupt status set must flush cleanly without poisoning
+      Thread.currentThread().interrupt();
+      try {
+        sharedWal.createAndAppend(ByteBuffer.wrap("interrupted-close-5".getBytes()));
+        sharedWal.close();
+        assertTrue(Thread.currentThread().isInterrupted());
+      } finally {
+        Thread.interrupted(); // Always clear test thread interrupt flag
+      }
+    } finally {
+      sharedWal.close();
+    }
+
+    // Reopen and verify all 6 entries persisted losslessly
+    try (FileBasedWAL reopened = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
+      List<WALEntry> entries = Flux.from(reopened.readFrom(0L)).collectList().block();
+      assertEquals(6, entries.size());
+      assertEquals(span0, new String(entries.get(0).getDataAsBytes()));
+      assertEquals("healthy-1", new String(entries.get(1).getDataAsBytes()));
+      assertEquals(span2, new String(entries.get(2).getDataAsBytes()));
+      assertEquals("interrupted-3", new String(entries.get(3).getDataAsBytes()));
+      assertEquals("healthy-4", new String(entries.get(4).getDataAsBytes()));
+      assertEquals("interrupted-close-5", new String(entries.get(5).getDataAsBytes()));
+    }
+  }
 }
