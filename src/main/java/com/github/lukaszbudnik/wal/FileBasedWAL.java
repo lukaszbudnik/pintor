@@ -429,15 +429,19 @@ public class FileBasedWAL implements WriteAheadLog {
    *
    * <ul>
    *   <li>{@code FIRST_PART} (1): optional complete entries followed by the start of a spanning
-   *       entry (fills to page end; flushed immediately without rotating).
-   *   <li>{@code MIDDLE_PART} (2): full-page continuation slice (flushed immediately without
-   *       rotating).
-   *   <li>{@code LAST_PART} (4): final continuation slice; stays buffered if {@code >= 25} bytes
-   *       remain and the file has room below {@code maxFileSize}, allowing subsequent complete
-   *       entries or the next spanning entry's {@code FIRST_PART} to pack into the same page.
+   *       entry (fills to page end; sealed into {@link #pendingPages} until {@code LAST_PART}
+   *       flushes).
+   *   <li>{@code MIDDLE_PART} (2): full-page continuation slice (sealed into {@link #pendingPages}
+   *       until {@code LAST_PART} flushes).
+   *   <li>{@code LAST_PART} (4): final continuation slice; stays buffered with {@link
+   *       #pendingPages} while {@code >= 25} bytes remain, pending bytes stay below {@link
+   *       #MAX_PENDING_SPANNING_BYTES}, and the segment stays below {@code maxFileSize}, allowing
+   *       subsequent complete entries or the next spanning entry's {@code FIRST_PART} to pack into
+   *       the same page.
    *   <li>{@code FIRST_PART | LAST_PART} (5): page carries the {@code LAST_PART} of a previous
    *       spanning entry, optional complete entries, and the {@code FIRST_PART} of a new spanning
-   *       entry (flushed immediately without rotating so spanning entries never cross files).
+   *       entry (sealed into {@link #pendingPages} so spanning entries never cross files or leave
+   *       dangling prefixes on disk).
    * </ul>
    *
    * @param entry the WAL entry to write across multiple pages
@@ -533,9 +537,10 @@ public class FileBasedWAL implements WriteAheadLog {
   }
 
   /**
-   * Flush any sealed {@link #pendingPages} followed by {@link #currentPageBuffer} to disk in one
-   * contiguous append + fsync, trigger file rotation when eligible, and always reset to a clean
-   * page buffer afterwards.
+   * Flush any sealed {@link #pendingPages} followed by {@link #currentPageBuffer} to disk in a
+   * single contiguous write + fsync (rolling back partial disk writes and discarding failed
+   * buffered state on {@link IOException}), trigger file rotation when eligible, and always reset
+   * to a clean page buffer afterwards.
    */
   private void flushCurrentPage() throws IOException, WALException {
     boolean hasCurrentData =
@@ -546,42 +551,84 @@ public class FileBasedWAL implements WriteAheadLog {
     }
 
     byte lastFlags = currentPageContinuationFlags;
+    if (hasCurrentData
+        && (lastFlags & (WALPageHeader.FIRST_PART | WALPageHeader.MIDDLE_PART)) != 0) {
+      throw new IllegalStateException(
+          "flushCurrentPage() called with open spanning flags: " + lastFlags);
+    }
+
     byte[] currentBytes = hasCurrentData ? stampCurrentPageHeader() : null;
-
-    long filePositionBefore = currentFile.getFilePointer();
     int pagesToWrite = pendingPages.size() + (hasCurrentData ? 1 : 0);
+    long filePositionBefore = currentFile.getFilePointer();
 
-    for (byte[] pendingPage : pendingPages) {
-      currentFile.write(pendingPage);
+    try {
+      if (pendingPages.isEmpty()) {
+        currentFile.write(currentBytes);
+      } else {
+        long totalBytes = (long) pagesToWrite * pageSize;
+        if (totalBytes <= Integer.MAX_VALUE - 8) {
+          byte[] batch = new byte[(int) totalBytes];
+          int offset = 0;
+          for (byte[] pendingPage : pendingPages) {
+            System.arraycopy(pendingPage, 0, batch, offset, pageSize);
+            offset += pageSize;
+          }
+          if (currentBytes != null) {
+            System.arraycopy(currentBytes, 0, batch, offset, pageSize);
+          }
+          currentFile.write(batch);
+        } else {
+          ByteBuffer[] buffers = new ByteBuffer[pagesToWrite];
+          int idx = 0;
+          for (byte[] pendingPage : pendingPages) {
+            buffers[idx++] = ByteBuffer.wrap(pendingPage);
+          }
+          if (currentBytes != null) {
+            buffers[idx] = ByteBuffer.wrap(currentBytes);
+          }
+          var channel = currentFile.getChannel();
+          long remaining = totalBytes;
+          while (remaining > 0) {
+            long written = channel.write(buffers);
+            if (written <= 0) {
+              throw new IOException("Failed to make progress writing spanning pages");
+            }
+            remaining -= written;
+          }
+        }
+      }
+      currentFile.getFD().sync();
+    } catch (IOException e) {
+      // Roll back partial writes on disk and clear failed buffers so subsequent sync()/close()
+      // or retries cannot emit dangling or duplicate spanning pages.
+      try {
+        currentFile.setLength(filePositionBefore);
+        currentFile.seek(filePositionBefore);
+      } catch (IOException rollbackEx) {
+        e.addSuppressed(rollbackEx);
+      }
+      pendingPages.clear();
+      initializeNewPage();
+      throw e;
     }
-    if (currentBytes != null) {
-      currentFile.write(currentBytes);
-    }
-    currentFile.getFD().sync();
+
     pendingPages.clear();
+    metrics.incrementPagesWritten(pagesToWrite);
 
-    long filePositionAfter = currentFile.getFilePointer();
-    logger.debug(
-        "Flushed {} page(s) to disk: filePos={}-{}, fileSize={} bytes, lastFlags={}",
-        pagesToWrite,
-        filePositionBefore,
-        filePositionAfter,
-        currentFile.length(),
-        lastFlags);
-
-    for (int i = 0; i < pagesToWrite; i++) {
-      metrics.incrementPagesWritten();
+    long fileLength = currentFile.length();
+    if (logger.isDebugEnabled()) {
+      logger.debug(
+          "Flushed {} page(s) to disk: filePos={}-{}, fileSize={} bytes, lastFlags={}",
+          pagesToWrite,
+          filePositionBefore,
+          currentFile.getFilePointer(),
+          fileLength,
+          lastFlags);
     }
 
-    // Rotate only when no spanning entry is currently open (never on FIRST_PART or MIDDLE_PART,
-    // including combined FIRST_PART | LAST_PART). Always leave a fresh page buffer afterwards.
-    boolean spanningEntryOpen =
-        hasCurrentData && (lastFlags & (WALPageHeader.FIRST_PART | WALPageHeader.MIDDLE_PART)) != 0;
-    if (!spanningEntryOpen && currentFile.length() >= maxFileSize) {
+    if (fileLength >= maxFileSize) {
       logger.debug(
-          "File size limit reached: {} >= {}, triggering rotation",
-          currentFile.length(),
-          maxFileSize);
+          "File size limit reached: {} >= {}, triggering rotation", fileLength, maxFileSize);
       rotateFile(); // Calls openCurrentFile() -> initializeNewPage()
     } else {
       initializeNewPage();
@@ -883,26 +930,29 @@ public class FileBasedWAL implements WriteAheadLog {
     }
   }
 
-  /**
-   * Emits entries from a WAL file, supporting complete entries, spanning entries, mixed pages
-   * (complete entries + {@code FIRST_PART} or {@code LAST_PART} + complete entries), and combined
-   * {@code FIRST_PART | LAST_PART} pages while remaining backward-compatible with format v1 files.
-   *
-   * <p>Each non-{@code MIDDLE_PART} page is parsed in strict region order:
-   *
-   * <ol>
-   *   <li>{@code LAST_PART} tail (exact remaining bytes from the active spanning entry's header
-   *       length)
-   *   <li>Zero or more complete entries
-   *   <li>Optional trailing {@code FIRST_PART} slice extending to the end of the page
-   * </ol>
-   */
+  /** Exposes the backing array directly to avoid an extra copy in {@code toByteArray()}. */
+  private static final class DirectByteArrayOutputStream extends ByteArrayOutputStream {
+    DirectByteArrayOutputStream(int size) {
+      super(size);
+    }
+
+    byte[] rawBuffer() {
+      return buf;
+    }
+
+    int length() {
+      return count;
+    }
+  }
+
   /** Tracks active spanning-entry reassembly state across consecutive pages of one WAL segment. */
   private static final class SpanningReadState {
+    private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
+
     private boolean active;
     private long expectedTotalBytes;
     private long bytesConsumed;
-    private ByteArrayOutputStream buffer;
+    private DirectByteArrayOutputStream buffer;
     // Tracks the firstSequence of the immediately preceding completed LAST_PART page to safely
     // skip legacy released v1.1.0 duplicate stale LAST_PART pages without masking true corruption.
     private long lastCompletedSequence = -1;
@@ -932,15 +982,19 @@ public class FileBasedWAL implements WriteAheadLog {
         boolean capture,
         byte[] pageData,
         int pos,
-        long maxRemainingFileBytes) {
+        long maxRemainingFileBytes)
+        throws WALException {
+      if (totalEntrySize > MAX_ARRAY_SIZE) {
+        throw new WALException("invalid spanning entry size " + totalEntrySize);
+      }
       this.active = true;
       this.expectedTotalBytes = totalEntrySize;
       this.bytesConsumed = chunkLen;
       this.lastCompletedSequence = -1;
       if (capture) {
-        int initialCapacity =
-            (int) Math.min(totalEntrySize, Math.max(chunkLen, maxRemainingFileBytes));
-        this.buffer = new ByteArrayOutputStream(initialCapacity);
+        long cappedCapacity = Math.min(totalEntrySize, Math.max(chunkLen, maxRemainingFileBytes));
+        int initialCapacity = (int) Math.min(cappedCapacity, MAX_ARRAY_SIZE);
+        this.buffer = new DirectByteArrayOutputStream(initialCapacity);
         this.buffer.write(pageData, pos, chunkLen);
       } else {
         this.buffer = null;
@@ -979,7 +1033,7 @@ public class FileBasedWAL implements WriteAheadLog {
       WALEntry entry = null;
       if (buffer != null) {
         buffer.write(pageData, 0, lastPartLen);
-        entry = WALEntry.deserialize(buffer.toByteArray());
+        entry = WALEntry.deserialize(buffer.rawBuffer(), 0, buffer.length());
       }
       resetAfterLastPart(completedSequence);
       return entry;
@@ -994,6 +1048,21 @@ public class FileBasedWAL implements WriteAheadLog {
     }
   }
 
+  /**
+   * Emits entries from a WAL file, supporting complete entries, spanning entries, mixed pages
+   * (complete entries + {@code FIRST_PART} or {@code LAST_PART} + complete entries), and combined
+   * {@code FIRST_PART | LAST_PART} pages while remaining backward-compatible with format v1 files
+   * produced by both Pintor 1.0.0 and released 1.1.0.
+   *
+   * <p>Each non-{@code MIDDLE_PART} page is parsed in strict region order:
+   *
+   * <ol>
+   *   <li>{@code LAST_PART} tail (exact remaining bytes from the active spanning entry's header
+   *       length)
+   *   <li>Zero or more complete entries
+   *   <li>Optional trailing {@code FIRST_PART} slice extending to the end of the page
+   * </ol>
+   */
   private <T extends Comparable<T>> void emitEntriesFromFile(
       FluxSink<WALEntry> sink, Path walFile, RangeQuery<T> query) throws IOException, WALException {
     logger.debug(
@@ -1260,6 +1329,9 @@ public class FileBasedWAL implements WriteAheadLog {
       List<Integer> filesToRemove = new ArrayList<>();
 
       for (Map.Entry<Integer, Path> fileEntry : walFiles.entrySet()) {
+        if (fileEntry.getKey() == currentFileIndex) {
+          continue; // Never unlink the active open WAL segment
+        }
         Path filePath = fileEntry.getValue();
         if (Files.exists(filePath)) {
           long maxSeqInFile = findMaxSequenceInFile(filePath);

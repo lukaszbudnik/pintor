@@ -34,6 +34,12 @@ public class WALEntry {
     }
   }
 
+  private WALEntry(long sequenceNumber, Instant timestamp, byte[] ownedBytes) {
+    this.sequenceNumber = sequenceNumber;
+    this.timestamp = timestamp;
+    this.data = ownedBytes != null ? ByteBuffer.wrap(ownedBytes).asReadOnlyBuffer() : null;
+  }
+
   // Getters
   public long getSequenceNumber() {
     return sequenceNumber;
@@ -97,35 +103,35 @@ public class WALEntry {
 
     ByteBuffer buffer = ByteBuffer.wrap(data, offset, length);
 
-    // Read entry fields
+    // Read entry header fields
     buffer.get(); // entryType (covered by CRC32 below)
     long sequenceNumber = buffer.getLong();
     long timestampMillis = buffer.getLong();
     int dataLength = buffer.getInt();
 
     int crc32Length = 4;
+    int headerPrefixLength = FileBasedWAL.ENTRY_HEADER_SIZE - crc32Length;
 
-    if (dataLength < 0 || buffer.remaining() < dataLength + crc32Length) {
+    if (dataLength < 0 || buffer.remaining() - crc32Length < dataLength) {
       throw new WALException("Invalid entry data: invalid data length");
     }
 
-    // Read data and CRC
-    byte[] entryData = new byte[dataLength];
-    buffer.get(entryData);
-    int storedCrc = buffer.getInt();
-
-    // Validate CRC32 directly over the input slice (header + data, excluding trailing 4-byte CRC)
+    // Validate CRC32 directly over the input slice before allocating the payload array
+    int storedCrc = buffer.getInt(offset + headerPrefixLength + dataLength);
     CRC32 crc = new CRC32();
-    crc.update(data, offset, FileBasedWAL.ENTRY_HEADER_SIZE + dataLength - crc32Length);
+    crc.update(data, offset, headerPrefixLength + dataLength);
 
     if ((int) crc.getValue() != storedCrc) {
       throw new WALException("Entry CRC32 validation failed for sequence " + sequenceNumber);
     }
 
-    // Create entry
-    Instant timestamp = Instant.ofEpochMilli(timestampMillis);
-    ByteBuffer dataBuffer = dataLength > 0 ? ByteBuffer.wrap(entryData) : null;
-    return new WALEntry(sequenceNumber, timestamp, dataBuffer);
+    // Allocate payload once and wrap directly without a second defensive copy
+    byte[] entryData = null;
+    if (dataLength > 0) {
+      entryData = new byte[dataLength];
+      buffer.get(entryData);
+    }
+    return new WALEntry(sequenceNumber, Instant.ofEpochMilli(timestampMillis), entryData);
   }
 
   @Override

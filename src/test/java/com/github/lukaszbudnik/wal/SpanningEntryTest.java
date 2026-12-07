@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -590,6 +591,16 @@ class SpanningEntryTest {
     }
   }
 
+  private static Path writeSinglePageFile(Path dir, int pageSize, WALPageHeader header)
+      throws IOException {
+    Files.createDirectories(dir);
+    byte[] page = new byte[pageSize];
+    System.arraycopy(header.serialize(), 0, page, 0, WALPageHeader.HEADER_SIZE);
+    Path walFile = dir.resolve("wal-0.log");
+    Files.write(walFile, page);
+    return walFile;
+  }
+
   @Test
   void testOrphanContinuationPagesRejected(@TempDir Path baseDir) throws Exception {
     int pageSize = 4096;
@@ -597,12 +608,10 @@ class SpanningEntryTest {
 
     // Case 1: Orphan MIDDLE_PART page
     Path dirMiddle = baseDir.resolve("orphan-middle");
-    Files.createDirectories(dirMiddle);
-    byte[] middlePage = new byte[pageSize];
-    WALPageHeader middleHdr =
-        new WALPageHeader(0L, 0L, now, now, (short) 0, WALPageHeader.MIDDLE_PART, (byte) 4);
-    System.arraycopy(middleHdr.serialize(), 0, middlePage, 0, WALPageHeader.HEADER_SIZE);
-    Files.write(dirMiddle.resolve("wal-0.log"), middlePage);
+    writeSinglePageFile(
+        dirMiddle,
+        pageSize,
+        new WALPageHeader(0L, 0L, now, now, (short) 0, WALPageHeader.MIDDLE_PART, (byte) 4));
 
     try (FileBasedWAL localWal = new FileBasedWAL(dirMiddle, 64 * 1024, (byte) 4)) {
       Exception ex =
@@ -615,12 +624,10 @@ class SpanningEntryTest {
 
     // Case 2: Orphan LAST_PART page
     Path dirLast = baseDir.resolve("orphan-last");
-    Files.createDirectories(dirLast);
-    byte[] lastPage = new byte[pageSize];
-    WALPageHeader lastHdr =
-        new WALPageHeader(0L, 0L, now, now, (short) 0, WALPageHeader.LAST_PART, (byte) 4);
-    System.arraycopy(lastHdr.serialize(), 0, lastPage, 0, WALPageHeader.HEADER_SIZE);
-    Files.write(dirLast.resolve("wal-0.log"), lastPage);
+    writeSinglePageFile(
+        dirLast,
+        pageSize,
+        new WALPageHeader(0L, 0L, now, now, (short) 0, WALPageHeader.LAST_PART, (byte) 4));
 
     try (FileBasedWAL localWal = new FileBasedWAL(dirLast, 64 * 1024, (byte) 4)) {
       Exception ex =
@@ -634,12 +641,13 @@ class SpanningEntryTest {
 
   @Test
   void testLegacyV110DuplicateLastPartPageSkipped(@TempDir Path baseDir) throws Exception {
-    // Reproduces the exact on-disk artifact produced by released Pintor 1.1.0 when a spanning
-    // entry finished without rotating: a duplicate stale LAST_PART (flags=4) page immediately
-    // followed the real LAST_PART page with the same firstSequence.
+    // Reproduces both on-disk artifacts produced by released Pintor 1.1.0 when a spanning entry
+    // finished without rotating:
+    // (1) empty sync() writing a duplicate LAST_PART (firstSeq=0, lastSeq=0), and
+    // (2) small entries appended onto the stale LAST_PART buffer (firstSeq=0, lastSeq=2, cnt=2).
     int pageSize = 4096;
     int pageDataSize = pageSize - WALPageHeader.HEADER_SIZE;
-    Path dir = baseDir.resolve("legacy-v110");
+    Path dir = baseDir.resolve("legacy-v110-sync-dup");
 
     String spanningPayload = "L".repeat(pageDataSize + 600);
     try (FileBasedWAL localWal = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
@@ -647,8 +655,6 @@ class SpanningEntryTest {
       localWal.sync();
     }
 
-    // Duplicate the real LAST_PART page (page 1) right after itself to emulate released 1.1.0
-    // sync()
     Path walFile = dir.resolve("wal-0.log");
     byte[] original = Files.readAllBytes(walFile);
     assertEquals(2 * pageSize, original.length);
@@ -660,7 +666,7 @@ class SpanningEntryTest {
     System.arraycopy(dupLastPart, 0, v110File, 2 * pageSize, pageSize);
     Files.write(walFile, v110File);
 
-    // Reopen, read, and append new entries — must succeed without throwing LAST_PART error
+    // Case 1: Empty-sync duplicate LAST_PART — must reopen, read, and accept new appends cleanly
     try (FileBasedWAL reopened = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
       List<WALEntry> entries = Flux.from(reopened.readFrom(0L)).collectList().block();
       assertEquals(1, entries.size());
@@ -675,11 +681,32 @@ class SpanningEntryTest {
       assertEquals("after-v110-upgrade", new String(afterAppend.get(1).getDataAsBytes()));
     }
 
-    // A stray LAST_PART page with a mismatched firstSequence must still be rejected as corrupted
+    // Case 2: Stale LAST_PART with appended small entries (firstSeq=0, lastSeq=2, entryCount=2)
+    Path appendedDupDir = baseDir.resolve("legacy-v110-appended-dup");
+    Files.createDirectories(appendedDupDir);
+    Instant now = Instant.now();
+    byte[] appendedStalePage = new byte[pageSize];
+    System.arraycopy(dupLastPart, 0, appendedStalePage, 0, pageSize);
+    WALPageHeader appendedStaleHdr =
+        new WALPageHeader(0L, 2L, now, now, (short) 2, WALPageHeader.LAST_PART, (byte) 4);
+    System.arraycopy(
+        appendedStaleHdr.serialize(), 0, appendedStalePage, 0, WALPageHeader.HEADER_SIZE);
+    byte[] v110AppendedFile = new byte[3 * pageSize];
+    System.arraycopy(original, 0, v110AppendedFile, 0, 2 * pageSize);
+    System.arraycopy(appendedStalePage, 0, v110AppendedFile, 2 * pageSize, pageSize);
+    Files.write(appendedDupDir.resolve("wal-0.log"), v110AppendedFile);
+
+    try (FileBasedWAL reopened = new FileBasedWAL(appendedDupDir, 64 * 1024, (byte) 4)) {
+      assertEquals(2L, reopened.getCurrentSequenceNumber());
+      List<WALEntry> entries = Flux.from(reopened.readFrom(0L)).collectList().block();
+      assertEquals(1, entries.size());
+      assertEquals(spanningPayload, new String(entries.get(0).getDataAsBytes()));
+    }
+
+    // Case 3: Stray LAST_PART page with mismatched firstSequence must still be rejected
     Path mismatchDir = baseDir.resolve("legacy-mismatch");
     Files.createDirectories(mismatchDir);
     byte[] badDup = new byte[pageSize];
-    Instant now = Instant.now();
     WALPageHeader badHdr =
         new WALPageHeader(99L, 99L, now, now, (short) 0, WALPageHeader.LAST_PART, (byte) 4);
     System.arraycopy(badHdr.serialize(), 0, badDup, 0, WALPageHeader.HEADER_SIZE);
@@ -787,10 +814,10 @@ class SpanningEntryTest {
                 () -> {
                   try {
                     startLatch.await();
-                    for (int i = 0; i < 15; i++) {
+                    for (int i = 0; i < 20; i++) {
                       String payload =
                           (i % 2 == 0)
-                              ? ("S" + i + "_").concat("x".repeat(pageDataSize + 500))
+                              ? ("S" + i + "_").concat("x".repeat(pageDataSize * 5 + 500))
                               : "small_" + i;
                       localWal.createAndAppend(ByteBuffer.wrap(payload.getBytes()));
                     }
@@ -828,7 +855,7 @@ class SpanningEntryTest {
       }
 
       List<WALEntry> finalEntries = Flux.from(localWal.readFrom(0L)).collectList().block();
-      assertEquals(16, finalEntries.size());
+      assertEquals(21, finalEntries.size());
     }
   }
 
@@ -888,11 +915,8 @@ class SpanningEntryTest {
 
     // Case 1: Undefined high continuation flag bit (0x08)
     Path highBitDir = baseDir.resolve("high-bit");
-    Files.createDirectories(highBitDir);
-    byte[] highBitPage = new byte[pageSize];
-    WALPageHeader highBitHdr = new WALPageHeader(0L, 0L, now, now, (short) 1, (byte) 8, (byte) 4);
-    System.arraycopy(highBitHdr.serialize(), 0, highBitPage, 0, WALPageHeader.HEADER_SIZE);
-    Files.write(highBitDir.resolve("wal-0.log"), highBitPage);
+    writeSinglePageFile(
+        highBitDir, pageSize, new WALPageHeader(0L, 0L, now, now, (short) 1, (byte) 8, (byte) 4));
 
     try (FileBasedWAL localWal = new FileBasedWAL(highBitDir, 64 * 1024, (byte) 4)) {
       Exception ex =
@@ -905,9 +929,9 @@ class SpanningEntryTest {
 
     // Case 2: Invalid combination FIRST_PART | MIDDLE_PART (3)
     Path comboDir = baseDir.resolve("bad-middle-combo");
-    Files.createDirectories(comboDir);
-    byte[] comboPage = new byte[pageSize];
-    WALPageHeader comboHdr =
+    writeSinglePageFile(
+        comboDir,
+        pageSize,
         new WALPageHeader(
             0L,
             0L,
@@ -915,9 +939,7 @@ class SpanningEntryTest {
             now,
             (short) 0,
             (byte) (WALPageHeader.FIRST_PART | WALPageHeader.MIDDLE_PART),
-            (byte) 4);
-    System.arraycopy(comboHdr.serialize(), 0, comboPage, 0, WALPageHeader.HEADER_SIZE);
-    Files.write(comboDir.resolve("wal-0.log"), comboPage);
+            (byte) 4));
 
     try (FileBasedWAL localWal = new FileBasedWAL(comboDir, 64 * 1024, (byte) 4)) {
       Exception ex =
@@ -930,12 +952,10 @@ class SpanningEntryTest {
 
     // Case 3: FIRST_PART flag set on page with no spanning entry (empty/padded body)
     Path emptyFirstDir = baseDir.resolve("empty-first");
-    Files.createDirectories(emptyFirstDir);
-    byte[] emptyFirstPage = new byte[pageSize];
-    WALPageHeader emptyFirstHdr =
-        new WALPageHeader(0L, 0L, now, now, (short) 1, WALPageHeader.FIRST_PART, (byte) 4);
-    System.arraycopy(emptyFirstHdr.serialize(), 0, emptyFirstPage, 0, WALPageHeader.HEADER_SIZE);
-    Files.write(emptyFirstDir.resolve("wal-0.log"), emptyFirstPage);
+    writeSinglePageFile(
+        emptyFirstDir,
+        pageSize,
+        new WALPageHeader(0L, 0L, now, now, (short) 1, WALPageHeader.FIRST_PART, (byte) 4));
 
     try (FileBasedWAL localWal = new FileBasedWAL(emptyFirstDir, 64 * 1024, (byte) 4)) {
       Exception ex =
@@ -944,6 +964,222 @@ class SpanningEntryTest {
       Throwable cause = Exceptions.unwrap(ex);
       assertInstanceOf(WALException.class, cause);
       assertTrue(cause.getMessage().contains("FIRST_PART flag set without spanning entry"));
+    }
+
+    // Case 4: NO_CONTINUATION page appearing while a spanning entry is still active
+    Path midNonSpanDir = baseDir.resolve("mid-non-span");
+    try (FileBasedWAL seedWal = new FileBasedWAL(midNonSpanDir, 64 * 1024, (byte) 4)) {
+      seedWal.createAndAppend(ByteBuffer.wrap("X".repeat(5000).getBytes()));
+      seedWal.sync();
+    }
+    byte[] validTwoPages = Files.readAllBytes(midNonSpanDir.resolve("wal-0.log"));
+    byte[] badSecondPage = new byte[pageSize];
+    WALPageHeader nonContHdr =
+        new WALPageHeader(1L, 1L, now, now, (short) 1, WALPageHeader.NO_CONTINUATION, (byte) 4);
+    System.arraycopy(nonContHdr.serialize(), 0, badSecondPage, 0, WALPageHeader.HEADER_SIZE);
+    System.arraycopy(badSecondPage, 0, validTwoPages, pageSize, pageSize);
+    Files.write(midNonSpanDir.resolve("wal-0.log"), validTwoPages);
+
+    try (FileBasedWAL reopened = new FileBasedWAL(midNonSpanDir, 64 * 1024, (byte) 4)) {
+      Exception ex =
+          assertThrows(
+              Exception.class, () -> Flux.from(reopened.readFrom(0L)).collectList().block());
+      Throwable cause = Exceptions.unwrap(ex);
+      assertInstanceOf(WALException.class, cause);
+      assertTrue(
+          cause.getMessage().contains("expected continuation page for active spanning entry"));
+    }
+
+    // Case 5: MIDDLE_PART page exceeding expected spanning entry size
+    Path extraMidDir = baseDir.resolve("extra-middle");
+    try (FileBasedWAL seedWal = new FileBasedWAL(extraMidDir, 64 * 1024, (byte) 4)) {
+      seedWal.createAndAppend(ByteBuffer.wrap("Y".repeat(5000).getBytes()));
+      seedWal.sync();
+    }
+    byte[] twoPages = Files.readAllBytes(extraMidDir.resolve("wal-0.log"));
+    byte[] badMidPage = new byte[pageSize];
+    WALPageHeader midHdr =
+        new WALPageHeader(0L, 0L, now, now, (short) 0, WALPageHeader.MIDDLE_PART, (byte) 4);
+    System.arraycopy(midHdr.serialize(), 0, badMidPage, 0, WALPageHeader.HEADER_SIZE);
+    System.arraycopy(badMidPage, 0, twoPages, pageSize, pageSize);
+    Files.write(extraMidDir.resolve("wal-0.log"), twoPages);
+
+    try (FileBasedWAL reopened = new FileBasedWAL(extraMidDir, 64 * 1024, (byte) 4)) {
+      Exception ex =
+          assertThrows(
+              Exception.class, () -> Flux.from(reopened.readFrom(0L)).collectList().block());
+      Throwable cause = Exceptions.unwrap(ex);
+      assertInstanceOf(WALException.class, cause);
+      assertTrue(cause.getMessage().contains("MIDDLE_PART exceeds expected spanning entry size"));
+    }
+
+    // Case 6: WALEntry.deserialize integer overflow protection on near-Integer.MAX_VALUE dataLength
+    ByteBuffer overflowEntry = ByteBuffer.allocate(FileBasedWAL.ENTRY_HEADER_SIZE);
+    overflowEntry.put(FileBasedWAL.DATA_ENTRY);
+    overflowEntry.putLong(0L);
+    overflowEntry.putLong(now.toEpochMilli());
+    overflowEntry.putInt(Integer.MAX_VALUE);
+    overflowEntry.putInt(0);
+    WALException overflowEx =
+        assertThrows(WALException.class, () -> WALEntry.deserialize(overflowEntry.array()));
+    assertTrue(overflowEx.getMessage().contains("invalid data length"));
+  }
+
+  @Test
+  void testTruncateUpToNextSequencePreservesActiveSegment(@TempDir Path dir) throws Exception {
+    int pageSize = 4096;
+    // Case 1: Fresh active segment with buffered entries — truncate(nextSeq) must NOT unlink it
+    try (FileBasedWAL localWal = new FileBasedWAL(dir, 4 * pageSize, (byte) 4)) {
+      localWal.createAndAppend(ByteBuffer.wrap("buffered-0".getBytes()));
+      localWal.createAndAppend(ByteBuffer.wrap("buffered-1".getBytes()));
+
+      long nextSeq = localWal.getNextSequenceNumber(); // 2
+      localWal.truncate(nextSeq);
+
+      // Active file must still exist on disk and accept subsequent appends
+      assertTrue(Files.exists(dir.resolve("wal-0.log")));
+      localWal.createAndAppend(ByteBuffer.wrap("after-truncate-2".getBytes()));
+      localWal.sync();
+
+      List<WALEntry> entries = Flux.from(localWal.readFrom(2L)).collectList().block();
+      assertEquals(1, entries.size());
+      assertEquals("after-truncate-2", new String(entries.get(0).getDataAsBytes()));
+    }
+
+    // Verify survival across restart
+    try (FileBasedWAL reopened = new FileBasedWAL(dir, 4 * pageSize, (byte) 4)) {
+      assertEquals(2L, reopened.getCurrentSequenceNumber());
+      List<WALEntry> entries = Flux.from(reopened.readFrom(2L)).collectList().block();
+      assertEquals(1, entries.size());
+      assertEquals("after-truncate-2", new String(entries.get(0).getDataAsBytes()));
+    }
+
+    // Case 2: After rotation, truncate(nextSeq) deletes closed wal-0.log but preserves active file
+    Path rotDir = dir.resolve("rotated");
+    try (FileBasedWAL localWal = new FileBasedWAL(rotDir, 3 * pageSize, (byte) 4)) {
+      // Fill 3 pages to rotate wal-0.log -> wal-1.log
+      for (int i = 0; i < 3; i++) {
+        localWal.createAndAppend(
+            ByteBuffer.wrap(("r" + i + "_").concat("a".repeat(3900)).getBytes()));
+        localWal.sync();
+      }
+      assertTrue(Files.exists(rotDir.resolve("wal-0.log")));
+      assertTrue(Files.exists(rotDir.resolve("wal-1.log")));
+
+      // Buffer an entry in newly rotated wal-1.log and truncate up to nextSeq
+      localWal.createAndAppend(ByteBuffer.wrap("r3_buffered".getBytes()));
+      long nextSeq = localWal.getNextSequenceNumber();
+      localWal.truncate(nextSeq);
+
+      assertFalse(Files.exists(rotDir.resolve("wal-0.log")), "Closed old segment should be pruned");
+      assertTrue(Files.exists(rotDir.resolve("wal-1.log")), "Active segment must be preserved");
+
+      localWal.createAndAppend(ByteBuffer.wrap("r4_after_truncate".getBytes()));
+      localWal.sync();
+
+      List<WALEntry> tail = Flux.from(localWal.readFrom(nextSeq)).collectList().block();
+      assertEquals(1, tail.size());
+      assertEquals("r4_after_truncate", new String(tail.get(0).getDataAsBytes()));
+    }
+
+    // Verify rotated active segment survives restart cleanly
+    try (FileBasedWAL reopened = new FileBasedWAL(rotDir, 3 * pageSize, (byte) 4)) {
+      assertEquals(4L, reopened.getCurrentSequenceNumber());
+      List<WALEntry> tail = Flux.from(reopened.readFrom(4L)).collectList().block();
+      assertEquals(1, tail.size());
+      assertEquals("r4_after_truncate", new String(tail.get(0).getDataAsBytes()));
+    }
+  }
+
+  @Test
+  void testFlushIOExceptionRollsBackPartialWriteAndClearsPendingPages(@TempDir Path dir)
+      throws Exception {
+    int pageSize = 4096;
+    int pageDataSize = pageSize - WALPageHeader.HEADER_SIZE;
+
+    try (FileBasedWAL localWal = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
+      // Seed one committed page on disk
+      localWal.createAndAppend(ByteBuffer.wrap("committed-0".getBytes()));
+      localWal.sync();
+
+      Path walFile = dir.resolve("wal-0.log");
+      long committedLength = Files.size(walFile);
+      assertEquals(pageSize, committedLength);
+
+      // Inject a RandomAccessFile that writes partial bytes then throws IOException (e.g. ENOSPC)
+      Field currentFileField = FileBasedWAL.class.getDeclaredField("currentFile");
+      currentFileField.setAccessible(true);
+      RandomAccessFile realFile = (RandomAccessFile) currentFileField.get(localWal);
+      realFile.close();
+
+      AtomicBoolean failNextWrite = new AtomicBoolean(true);
+      RandomAccessFile failingFile =
+          new RandomAccessFile(walFile.toFile(), "rw") {
+            @Override
+            public void write(byte[] b) throws IOException {
+              if (failNextWrite.compareAndSet(true, false)) {
+                super.write(b, 0, Math.min(pageSize, b.length)); // Partial dangling FIRST_PART
+                throw new IOException("Simulated ENOSPC during flush");
+              }
+              super.write(b);
+            }
+          };
+      failingFile.seek(committedLength);
+      currentFileField.set(localWal, failingFile);
+
+      // Write a spanning entry that fills LAST_PART (< 25B left) so flushCurrentPage() executes
+      int exactTwoPagePayload = pageDataSize * 2 - FileBasedWAL.ENTRY_HEADER_SIZE - 10;
+      assertThrows(
+          WALException.class,
+          () ->
+              localWal.createAndAppend(
+                  ByteBuffer.wrap("E".repeat(exactTwoPagePayload).getBytes())));
+
+      // File must be rolled back to committedLength (no dangling FIRST_PART left on disk)
+      assertEquals(committedLength, Files.size(walFile));
+
+      // Closing/syncing after failed flush must NOT emit duplicate or dangling spanning pages
+      localWal.sync();
+      assertEquals(committedLength, Files.size(walFile));
+
+      // Subsequent append succeeds cleanly with intact sequence and data
+      localWal.createAndAppend(ByteBuffer.wrap("recovered-1".getBytes()));
+      localWal.sync();
+    }
+
+    try (FileBasedWAL reopened = new FileBasedWAL(dir, 64 * 1024, (byte) 4)) {
+      List<WALEntry> entries = Flux.from(reopened.readFrom(0L)).collectList().block();
+      assertEquals(2, entries.size());
+      assertEquals("committed-0", new String(entries.get(0).getDataAsBytes()));
+      assertEquals("recovered-1", new String(entries.get(1).getDataAsBytes()));
+    }
+  }
+
+  @Test
+  void testPendingSpanningCapTriggersFlush(@TempDir Path dir) throws Exception {
+    int pageSize = 4096;
+    int pageDataSize = pageSize - WALPageHeader.HEADER_SIZE;
+    // Large 64MB maxFileSize so only MAX_PENDING_SPANNING_BYTES (1MB) triggers the flush
+    try (FileBasedWAL localWal = new FileBasedWAL(dir, 64 * 1024 * 1024, (byte) 4)) {
+      int entryPayload = pageDataSize * 10 + 500; // ~40KB spanning entry, leaves room on LAST_PART
+      int count = 30; // ~1.2MB total -> exceeds 1MB pending cap without calling sync()
+      for (int i = 0; i < count; i++) {
+        localWal.createAndAppend(
+            ByteBuffer.wrap(("C" + i + "_").concat("p".repeat(entryPayload)).getBytes()));
+      }
+
+      // Disk must already have flushed complete spanning pages before sync()
+      Path walFile = dir.resolve("wal-0.log");
+      assertTrue(Files.size(walFile) >= 1024 * 1024, "Expected flush at 1MB pending cap");
+      List<WALPageHeader> headers = readPageHeaders(walFile, pageSize);
+      WALPageHeader lastOnDisk = headers.get(headers.size() - 1);
+      assertFalse(
+          lastOnDisk.isFirstPart() || lastOnDisk.isMiddlePart(),
+          "Flushed file must not end mid-spanning");
+
+      localWal.sync();
+      List<WALEntry> entries = Flux.from(localWal.readFrom(0L)).collectList().block();
+      assertEquals(count, entries.size());
     }
   }
 

@@ -147,7 +147,7 @@ When `entrySize > pageDataSize`, `writeSpanningEntry()` slices the single serial
 - Continuation pages (`MIDDLE_PART`, `LAST_PART`) carry **raw continuation slices** of the single serialized entry byte array — they do **not** add another 25-byte entry header per page.
 - If the current page has at least `ENTRY_HEADER_SIZE` (25 bytes) remaining, `FIRST_PART` is packed directly after any existing complete entries or prior `LAST_PART` tail, incrementing `entryCount` and OR-ing `FIRST_PART` into `currentPageContinuationFlags` (`FIRST_PART` = 1 or `FIRST_PART | LAST_PART` = 5).
 - `FIRST_PART`, `FIRST_PART | LAST_PART`, and `MIDDLE_PART` pages are sealed into an in-memory `pendingPages` queue rather than written to disk ahead of `LAST_PART`, so disk **never** contains a dangling incomplete spanning entry between `createAndAppend()` and `sync()`.
-- `LAST_PART` pages (`entryCount = 0` initially, `flags = LAST_PART` = 4) stay buffered with their `pendingPages` when `remaining >= 25` bytes, `pendingBytes < 1MB`, and `currentFile.length() + pendingBytes + pageSize < maxFileSize`, allowing subsequent complete entries or the next spanning entry's `FIRST_PART` to share the remaining page space. When flushed, all `pendingPages` plus `currentPageBuffer` are written contiguously with a single `fd.sync()`.
+- `LAST_PART` pages (`entryCount = 0` initially, `flags = LAST_PART` = 4) stay buffered with their `pendingPages` when `remaining >= 25` bytes, `pendingBytes < 1MB`, and `currentFile.length() + pendingBytes + pageSize < maxFileSize`, allowing subsequent complete entries or the next spanning entry's `FIRST_PART` to share the remaining page space. When flushed, all `pendingPages` plus `currentPageBuffer` are written in a single contiguous write + `fd.sync()` (and rolled back via `setLength`/`seek` + buffer clear if `IOException` occurs).
 - Every non-`MIDDLE_PART` page is parsed on read in strict region order:
   1. `LAST_PART` tail (if `isLastPart()`): consumes the exact remaining byte count (`25 + dataLength - bytesConsumed`) determined from the `FIRST_PART` entry header.
   2. Zero or more complete entries (`pos + 25 + dataLength <= dataSize`).
@@ -226,10 +226,10 @@ On construction, `FileBasedWAL.initialize()`:
 ## Truncation Architecture
 
 `truncate(long upToSequenceNumber)` operates at **whole-file granularity** under `lock.writeLock()`:
-- Iterates `walFiles`, calls `findMaxSequenceInFile(filePath)`, and deletes files where `maxSeqInFile != -1 && maxSeqInFile < upToSequenceNumber`, removing them from `walFiles`.
+- Flushes buffered pages, iterates `walFiles` (skipping the active `currentFileIndex`), calls `findMaxSequenceInFile(filePath)`, and deletes closed segments where `maxSeqInFile != -1 && maxSeqInFile < upToSequenceNumber`, removing them from `walFiles`.
 - **Current limitations ([ROADMAP.md §1.3](ROADMAP.md#13-fix-truncate-to-use-o1-page-headers-and-protect-the-active-wal-file-)):**
   - `findMaxSequenceInFile()` scans the file byte-by-byte looking for `DATA_ENTRY == 1` instead of reading the last 45-byte page header in `O(1)`.
-  - `truncate()` does not protect the active `currentFileIndex` or update `size()` / `isEmpty()`.
+  - `truncate()` does not update `size()` / `isEmpty()` ([ROADMAP.md §1.2](ROADMAP.md#12-fix-read-concurrency-visibility-size-and-post-close-safety-)).
 
 ---
 
