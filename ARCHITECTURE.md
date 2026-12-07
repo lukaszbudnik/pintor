@@ -81,7 +81,7 @@ Notes on `WALPageHeader.deserialize()`:
 | `FIRST_PART` | `1` | `001` | Page contains the start of a spanning entry |
 | `MIDDLE_PART` | `2` | `010` | Page contains a middle slice of a spanning entry |
 | `LAST_PART` | `4` | `100` | Page contains the final slice of a spanning entry |
-| `FIRST_PART \| LAST_PART` | `5` | `101` | Combined flag bitmask (currently broken on read — see below) |
+| `FIRST_PART \| LAST_PART` | `5` | `101` | Page carries `LAST_PART` of a previous spanning entry, optional complete entries, and `FIRST_PART` of the next spanning entry |
 
 ### Entry Framing (Variable Length: `25 + dataLength` bytes)
 
@@ -128,37 +128,35 @@ flowchart TD
 
 ### When Pages Flush to Disk
 
-`flushCurrentPageWithFlags()` writes the header into bytes `0..44` of the `pageSize` backing array, writes the **entire** `pageSize` array to `currentFile`, and immediately calls `currentFile.getFD().sync()`.
+`flushCurrentPage()` writes the header (using `currentPageContinuationFlags`) into bytes `0..44` of the `pageSize` backing array, writes the **entire** `pageSize` array to `currentFile`, immediately calls `currentFile.getFD().sync()`, triggers rotation if eligible, and always resets `currentPageBuffer` to a clean page afterwards.
 
 Flushes are triggered when:
 1. Remaining space in `currentPageBuffer` drops below `ENTRY_HEADER_SIZE` (25 bytes).
 2. An entry fits in an empty page (`<= pageDataSize`) but not in the current page.
-3. Each page chunk of a spanning entry is written inside `writeSpanningEntry()`.
+3. A spanning entry fills a `FIRST_PART` or `MIDDLE_PART` page, or completes a `LAST_PART` page with `< 25` bytes left or `currentFile.length() + pageSize >= maxFileSize`.
 4. `sync()` is called explicitly.
 5. Any `readFrom()` or `readRange()` subscription starts (calls `sync()` before reading).
 6. `close()` is called.
 
 Because `createAndAppend()` and `createAndAppendBatch()` do not call `sync()` unless a page happens to fill, writes are **buffered in memory** until one of the triggers above fires.
 
-### Spanning Entries (Actual Current Behavior & Known Bugs)
+### Spanning Entries & Mixed-Page Packing
 
 When `entrySize > pageDataSize`, `writeSpanningEntry()` slices the single serialized `byte[]` (`25 + dataLength` bytes) across multiple consecutive pages:
 - Continuation pages (`MIDDLE_PART`, `LAST_PART`) carry **raw continuation slices** of the single serialized entry byte array — they do **not** add another 25-byte entry header per page.
-- `entryCount` is set to `1` on the `FIRST_PART` page and `0` on `MIDDLE_PART` and `LAST_PART` pages.
-
-**Known discrepancies / active bugs in `1.1.0` (tracked in [ROADMAP.md §1.1](ROADMAP.md#11-fix-spanning-entry-buffer-lifecycle-combined-flags-and-mixed-pages-)):**
-1. **Mixed complete + spanning pages are bypassed:** Although `writeEntry()` checks `currentPageBuffer.remaining() >= ENTRY_HEADER_SIZE`, `writeSpanningEntry()` immediately checks `pageHasCompleteEntries` and flushes any page with complete entries (`NO_CONTINUATION`) before starting `FIRST_PART`.
-2. **Stale buffer after `LAST_PART`:** At the end of `writeSpanningEntry()`, `flushCurrentPageWithFlags(LAST_PART)` writes the final page to disk, but `initializeNewPage()` is only called `if (bytesWritten < totalBytes)` — which is `false` on the last chunk. Unless file rotation happens to trigger right then (which calls `openCurrentFile()` -> `initializeNewPage()`), `currentPageBuffer` retains the already-flushed `LAST_PART` bytes and `currentPageContinuationFlags == LAST_PART`:
-   - Small entries written next get appended to that dirty buffer and flushed as a second `LAST_PART` page, which `emitEntriesFromFile()` silently ignores.
-   - Another spanning entry written next produces a duplicate page with `FIRST_PART | LAST_PART` (5) that corrupts reads (documented in `ContinuationFlagTest`).
-3. **Reader flag order:** `emitEntriesFromFile()` checks `header.isFirstPart()` *before* `header.isLastPart()`, resetting `spanningEntryData` before completing the previous spanning entry on any combined-flag page.
-4. **Rotation on combined flags:** `flushCurrentPageWithFlags()` permits file rotation when `combinedFlags == (FIRST_PART | LAST_PART)`, which can split the newly started spanning entry across two files.
+- If the current page has at least `ENTRY_HEADER_SIZE` (25 bytes) remaining, `FIRST_PART` is packed directly after any existing complete entries or prior `LAST_PART` tail, incrementing `entryCount` and OR-ing `FIRST_PART` into `currentPageContinuationFlags` (`FIRST_PART` = 1 or `FIRST_PART | LAST_PART` = 5).
+- `MIDDLE_PART` pages fill the entire data section (`entryCount = 0`, `flags = MIDDLE_PART` = 2) and flush immediately without rotating.
+- `LAST_PART` pages (`entryCount = 0` initially, `flags = LAST_PART` = 4) stay buffered in memory when `remaining >= 25` bytes and `currentFile.length() + pageSize < maxFileSize`, allowing subsequent complete entries or the next spanning entry's `FIRST_PART` to share the remaining page space. When `currentFile.length() + pageSize >= maxFileSize`, `LAST_PART` flushes immediately so chained spanning entries still rotate cleanly at the segment size limit.
+- Every non-`MIDDLE_PART` page is parsed on read in strict region order:
+  1. `LAST_PART` tail (if `isLastPart()`): consumes the exact remaining byte count (`25 + dataLength - bytesConsumed`) determined from the `FIRST_PART` entry header.
+  2. Zero or more complete entries (`pos + 25 + dataLength <= dataSize`).
+  3. Optional trailing `FIRST_PART` slice extending to the end of the page (`pos + 25 + dataLength > dataSize`).
 
 ---
 
 ## File Rotation Architecture
 
-After each page flush in `flushCurrentPageWithFlags()`, if `combinedFlags` is `NO_CONTINUATION`, `LAST_PART`, or `FIRST_PART | LAST_PART` and `currentFile.length() >= maxFileSize`, `rotateFile()` runs:
+After each page flush in `flushCurrentPage()`, if no spanning entry is open (`flags` is `NO_CONTINUATION` or `LAST_PART` — never `FIRST_PART`, `MIDDLE_PART`, or `FIRST_PART | LAST_PART`) and `currentFile.length() >= maxFileSize`, `rotateFile()` runs:
 
 ```mermaid
 sequenceDiagram
@@ -167,9 +165,9 @@ sequenceDiagram
     participant FS as FileSystem
     participant CB as FileRotationCallback
 
-    W->>WAL: flushCurrentPageWithFlags()
+    W->>WAL: flushCurrentPage()
     WAL->>FS: write(page) + fd.sync()
-    WAL->>WAL: currentFile.length() >= maxFileSize?
+    WAL->>WAL: !spanningEntryOpen && fileSize >= maxFileSize?
     WAL->>FS: read first & last page headers (if callback != null)
     WAL->>FS: close current wal-N.log
     WAL->>CB: onFileRotated(firstSeq, firstTs, lastSeq, lastTs, path)
@@ -194,8 +192,8 @@ When subscribed:
    - Current caveats ([ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)): each binary-search step opens the candidate `RandomAccessFile` up to twice (`fileOverlapsRange()` and `getFileRange()`), and `metrics.filesScanned` is incremented by a formula (`ceil(2 * log2(totalFiles))`) rather than the actual probe count.
 3. **Level 2 — Page iteration within overlapping files (`emitEntriesFromFile`):**
    - **Currently linear `O(pages)`:** loops `offset = 0; offset + 45 <= fileSize; offset += pageSize`, reading and validating every 45-byte page header in the file.
-   - For non-spanning pages, checks `query.headerOverlapsRange(header)` before reading the data section (`emitEntriesFromPage`), stopping at padding (`entryType == 0`) or end of page.
-   - For spanning pages, accumulates page data sections into a `ByteArrayOutputStream` from `FIRST_PART` through `LAST_PART`, then deserializes and validates CRC32 once complete.
+   - For non-spanning pages (`NO_CONTINUATION`), skips reading the page body unless `query.headerOverlapsRange(header)` is true.
+   - For spanning and mixed pages, tracks exact spanning byte boundaries (`25 + dataLength` from `FIRST_PART`), processes `LAST_PART` before complete entries and any trailing `FIRST_PART`, skips `MIDDLE_PART` disk reads when the spanning entry falls outside the query range, and deserializes/CRC-validates overlapping spanning entries on `LAST_PART`.
    - Page-level binary search is **not yet implemented** ([ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)).
 4. **Streaming & backpressure:**
    - Entries are emitted synchronously in a tight loop inside `Flux.create(..., BUFFER)`. Downstream `request(n)` backpressure does not throttle disk I/O; excess entries are buffered in heap memory ([ROADMAP.md §2.2](ROADMAP.md#22-honor-reactive-streams-backpressure-in-readrange--readfrom-)).
@@ -264,7 +262,7 @@ Counters accumulate over the lifetime of a `FileBasedWAL` instance and are not r
 
 - Both Pintor `1.0.0` and `1.1.0` write **storage format version `1`** (`WALPageHeader.STORAGE_FORMAT_VERSION = 1`).
 - Compatibility fixtures generated by `1.0.0` live under `src/test/resources/v1-wal-files/` (`small-entries`, `large-entries`, `spanning-entries`, `mixed-workload`, `multiple-files`) and are verified by `BackwardCompatibilityTest`.
-- Note: the `spanning-entries` and `mixed-workload` fixtures exhibit missing trailing small entries written after spanning entries (the same stale-`LAST_PART`-buffer issue tracked in [ROADMAP.md §1.1](ROADMAP.md#11-fix-spanning-entry-buffer-lifecycle-combined-flags-and-mixed-pages-)).
+- Note: the immutable `1.0.0` `spanning-entries` and `mixed-workload` fixtures contain trailing small entries that were corrupted at write time by Pintor `1.0.0`'s stale-`LAST_PART`-buffer bug; the reader preserves backward compatibility with those legacy `NO_CONTINUATION` pages while newly written files pack trailing entries cleanly.
 
 ---
 
