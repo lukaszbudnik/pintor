@@ -55,7 +55,7 @@ Follow this procedure for **one** `ROADMAP.md` item per branch/PR. Always enforc
 6. **Update documentation and `ROADMAP.md`**
    - Update `README.md` (API examples, configuration, durability notes, and removing resolved limitations under **Current Status & Known Limitations**) and `ARCHITECTURE.md` (keeping it strictly accurate to the updated implementation).
    - Verify any new or updated Java snippets in `README.md` match the real public API and compile cleanly.
-   - Check off completed acceptance criteria in `ROADMAP.md`, flip the item status to `✅`, and append a concise row to the **Work log** table.
+   - Check off completed acceptance criteria in `ROADMAP.md` and flip the item heading status to `✅ (YYYY-MM-DD)`.
 
 7. **Collect metrics, commit, and hand off**
    - Verify `git status` contains only intended tracked changes.
