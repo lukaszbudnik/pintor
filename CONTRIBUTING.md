@@ -48,7 +48,7 @@ Run these checks before opening or updating a PR (the same gates run in `.github
 Before pushing, update:
 - [README.md](README.md) if public APIs, defaults, durability notes, or **Current Status & Known Limitations** changed.
 - [ARCHITECTURE.md](ARCHITECTURE.md) if internal format, concurrency, error-handling, or query behavior changed.
-- [ROADMAP.md](ROADMAP.md) acceptance criteria checkboxes, status icon, and **Work log** table.
+- [ROADMAP.md](ROADMAP.md) acceptance criteria checkboxes and inline item heading status (`✅ (YYYY-MM-DD)`).
 
 ## Submitting a Pull Request
 

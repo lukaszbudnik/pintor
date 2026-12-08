@@ -19,7 +19,7 @@
 - [ ] Follows [`AGENTS.md`](AGENTS.md) rules (single logical change, no unrelated refactors, no stubbed `assertTrue(true)` tests)
 - [ ] All acceptance criteria in [`ROADMAP.md`](ROADMAP.md) satisfied and covered by JUnit tests (including `BackwardCompatibilityTest`)
 - [ ] Local quality gates passed (`./gradlew spotlessCheck`, `./gradlew build` with JaCoCo >= 80%, and `./gradlew performanceTest` if hot paths changed)
-- [ ] Documentation updated (`README.md`, `ARCHITECTURE.md`, and `ROADMAP.md` status + Work log)
+- [ ] Documentation updated (`README.md`, `ARCHITECTURE.md`, and `ROADMAP.md` checkboxes + `✅ (YYYY-MM-DD)` status)
 
 ## Development & Verification Metrics *(optional — recommended for AI agents)*
 

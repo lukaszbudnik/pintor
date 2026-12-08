@@ -11,7 +11,7 @@ Lightweight, page-based Write Ahead Log (WAL) library written in Java 25 LTS (Gr
 - `.github/workflows/` — `gradle.yml` (CI build + dependency submission), `gradle-publish.yml`, `automerge.yml`
 - `CONTRIBUTING.md`, `.github/pull_request_template.md` — human contributor guide and PR checklist
 - `ARCHITECTURE.md` — accurate on-disk binary format (45-byte page header, 25-byte entry framing), write/read/rollback invariants, and current internal behavior
-- `ROADMAP.md` — prioritized backlog with acceptance criteria and work log
+- `ROADMAP.md` — prioritized backlog with acceptance criteria and inline `✅ (YYYY-MM-DD)` status
 
 ## Non-Negotiable Principles
 
@@ -29,7 +29,7 @@ Run all applicable checks before finishing any code change:
 2. `./gradlew build` — compiles with the Java 25 LTS toolchain, passes all JUnit tests (excluding `@Tag("performance")`), runs `spotlessCheck`, and passes JaCoCo instruction coverage verification (`minimum = 0.80`)
 3. Confirm `BackwardCompatibilityTest` passes against untouched `src/test/resources/v1-wal-files/`
 4. If write, read, spanning, range-query, or recovery hot paths changed: run `./gradlew performanceTest`
-5. Update `README.md` (public API examples, configuration, durability semantics, or resolved items under **Current Status & Known Limitations**), `ARCHITECTURE.md` (internal design/format/concurrency changes), and `ROADMAP.md` (acceptance checkboxes, status icon, and **Work log** row) for roadmap work
+5. Update `README.md` (public API examples, configuration, durability semantics, or resolved items under **Current Status & Known Limitations**), `ARCHITECTURE.md` (internal design/format/concurrency changes), and `ROADMAP.md` (acceptance checkboxes and inline heading status `✅ (YYYY-MM-DD)`) for roadmap work
 
 ## Required CI Checks on `main`
 

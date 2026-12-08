@@ -1,15 +1,15 @@
-# pintor roadmap & work log
+# pintor roadmap
 
 Living document tracking planned improvements. Items are addressed top to bottom.
 Each item has: **Problem**, **Proposal**, **Acceptance criteria**, and a **Status**.
 
-Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
+Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ parked
 
 ---
 
 ## Phase 0 — README, ARCHITECTURE & contributor readiness (visibility & accuracy)
 
-### 0.1 Rework `README.md`: fix broken examples, reposition, and cut duplication ✅
+### 0.1 Rework `README.md`: fix broken examples, reposition, and cut duplication ✅ (2026-12-08)
 
 **Problem:**
 - Several Quick Start / Usage code snippets in `README.md` **do not compile** against the current API:
@@ -36,7 +36,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] A new visitor understands within the first screen what Pintor does, its durability model, how it compares to alternatives, and how to add it or contribute.
 - [x] Duplicated storage-format / spanning internals moved to `ARCHITECTURE.md`; `README.md` is noticeably shorter above the fold.
 
-### 0.2 Reconcile `ARCHITECTURE.md` with the actual implementation ✅
+### 0.2 Reconcile `ARCHITECTURE.md` with the actual implementation ✅ (2026-12-08)
 
 **Problem:**
 - `ARCHITECTURE.md` documents features and numbers that do not match `FileBasedWAL.java`:
@@ -57,7 +57,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] Consistent `1.0.0` / `1.1.0` vs storage format `v1` terminology.
 - [x] Planned work links to `ROADMAP.md` rather than appearing as already implemented.
 
-### 0.3 Contributor & AI-PR guardrails ✅
+### 0.3 Contributor & AI-PR guardrails ✅ (2026-12-08)
 
 **Problem:**
 - Pintor has no `CONTRIBUTING.md`, no PR/issue templates, and no documented verification workflow for external contributors or coding agents (Spotless formatting, JUnit tests, JaCoCo ≥ 80% coverage, performance tests).
@@ -80,7 +80,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 
 ## Phase 1 — Correctness & data-integrity fixes
 
-### 1.1 Fix spanning-entry buffer lifecycle, combined flags, and mixed pages ✅
+### 1.1 Fix spanning-entry buffer lifecycle, combined flags, and mixed pages ✅ (2026-12-07)
 
 **Problem:**
 - In [FileBasedWAL.java](src/main/java/com/github/lukaszbudnik/wal/FileBasedWAL.java), `writeSpanningEntry()` flushes the final `LAST_PART` page without calling `initializeNewPage()` (unless file rotation happens to occur). Subsequent small entries are appended to the dirty buffer holding already-flushed bytes and `currentPageContinuationFlags == LAST_PART`, then flushed as a second `LAST_PART` page that `emitEntriesFromFile()` **silently drops** (visible in `BackwardCompatibilityTest` where 3 trailing entries are lost in `spanning-entries` and 10 in `mixed-workload`).
@@ -313,16 +313,3 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 | B10 | Monotonic / Hybrid Logical Clock timestamps | Clamp or use HLC timestamps so NTP wall-clock jumps never break timestamp binary-search monotonicity guarantees. |
 | B11 | Page-level encryption at rest | Optional AES-GCM page encryption with pluggable key provider (format v2). |
 | B12 | Async append API (`CompletableFuture` / `Mono`) | Non-blocking write API layered over group commit (B1) for reactive applications. |
-
----
-
-## Work log
-
-| Date | Item | Change | PR / commit |
-|------|------|--------|-------------|
-| 2026-11-28 | — | Roadmap created after project review | — |
-| 2026-11-28 | 0.1 | README reworked: fixed all non-compiling examples, added badges/Mermaid diagram/"Why Pintor?"/comparison table/GitHub Packages install/honest durability & known limitations, removed duplicated binary format internals, linked `ARCHITECTURE.md` and `ROADMAP.md` | — |
-| 2026-11-28 | 0.2 | `ARCHITECTURE.md` reconciled with actual `1.1.0` codebase: accurate 45B header & 25B entry layouts, real write/spanning/rotation/read/recovery/truncation/locking behavior, exact 9 `WALMetrics` counters, removed unsubstantiated benchmarks and phantom pseudocode | — |
-| 2026-11-28 | CI | Switched Dependabot to monthly grouped updates (`gradle` and `github-actions`) and added native `automerge.yml` (`dependabot/fetch-metadata@v3` + `gh pr merge --auto`) matching `migrator` | — |
-| 2026-12-07 | 1.1 | Implemented Option A spanning-entry buffer lifecycle & mixed/combined-flag (`FIRST_PART \| LAST_PART`) packing in `FileBasedWAL`, prevented file rotation on open spanning entries, unified `LAST_PART` → complete → `FIRST_PART` page reader with v1 backward compatibility, restored all disabled tests in `SpanningEntryTest`/`ContinuationFlagTest`, and updated `README.md` & `ARCHITECTURE.md` | PR #64 |
-| 2026-12-08 | 0.1–0.3 | Completed Phase 0 docs & contributor readiness: added `CONTRIBUTING.md` (delegating AI-agent details to `AGENTS.md` + `SKILL.md`), added Maven install coords & post-`1.1` accuracy updates in `README.md`, documented post-`1.1` write/read/interruption/rollback invariants & fixed Mermaid diagrams/section refs in `ARCHITECTURE.md`, and recorded PR #64 lessons in `AGENTS.md` & `SKILL.md` | `docs/phase-0-readme-architecture-contributing` |
