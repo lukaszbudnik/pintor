@@ -49,7 +49,7 @@ public class FileBasedWAL implements WriteAheadLog {
   private final WALMetrics metrics = new WALMetrics();
   private final FileRotationCallback rotationCallback;
 
-  private long currentSequenceNumber = -1;
+  private volatile long currentSequenceNumber = -1;
   private int currentFileIndex = 0;
   private RandomAccessFile currentFile;
   private long currentFileLength = 0;
@@ -1461,12 +1461,14 @@ public class FileBasedWAL implements WriteAheadLog {
 
   @Override
   public long getCurrentSequenceNumber() {
-    return currentSequenceNumber;
+    long sequenceNumber = currentSequenceNumber;
+    return sequenceNumber;
   }
 
   @Override
   public long getNextSequenceNumber() {
-    return currentSequenceNumber + 1;
+    long sequenceNumber = currentSequenceNumber;
+    return sequenceNumber + 1;
   }
 
   @Override
@@ -1547,12 +1549,14 @@ public class FileBasedWAL implements WriteAheadLog {
 
   @Override
   public long size() {
-    return currentSequenceNumber + 1;
+    long sequenceNumber = currentSequenceNumber;
+    return sequenceNumber + 1;
   }
 
   @Override
   public boolean isEmpty() {
-    return currentSequenceNumber == -1;
+    long sequenceNumber = currentSequenceNumber;
+    return sequenceNumber == -1;
   }
 
   @Override
@@ -1562,13 +1566,12 @@ public class FileBasedWAL implements WriteAheadLog {
 
   @Override
   public void close() throws Exception {
-    logger.info(
-        "Closing FileBasedWAL: currentSequence={}, totalFiles={}",
-        currentSequenceNumber,
-        walFiles.size());
-
     lock.writeLock().lock();
     try {
+      logger.info(
+          "Closing FileBasedWAL: currentSequence={}, totalFiles={}",
+          currentSequenceNumber,
+          walFiles.size());
       if (closed) {
         return;
       }

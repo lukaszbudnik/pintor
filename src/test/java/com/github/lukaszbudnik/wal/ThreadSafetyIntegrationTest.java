@@ -237,4 +237,91 @@ class ThreadSafetyIntegrationTest {
       assertEquals(i, allEntries.get(i).getSequenceNumber());
     }
   }
+
+  @Test
+  void sequenceGettersPublishMonotonicValuesDuringWrites() throws Exception {
+    // given
+    int entriesPerPhase = 32;
+    int phases = 4;
+    int totalEntries = entriesPerPhase * phases;
+    CountDownLatch start = new CountDownLatch(1);
+    CountDownLatch[] phaseWritten = new CountDownLatch[phases];
+    CountDownLatch[] phaseObserved = new CountDownLatch[phases];
+    for (int phase = 0; phase < phases; phase++) {
+      phaseWritten[phase] = new CountDownLatch(1);
+      phaseObserved[phase] = new CountDownLatch(1);
+    }
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+
+    try {
+      Future<?> writer =
+          executor.submit(
+              () -> {
+                try {
+                  start.await();
+                  for (int phase = 0; phase < phases; phase++) {
+                    int phaseStart = phase * entriesPerPhase;
+                    int phaseEnd = phaseStart + entriesPerPhase;
+                    for (int i = phaseStart; i < phaseEnd; i++) {
+                      wal.createAndAppend(ByteBuffer.wrap(("entry-" + i).getBytes()));
+                    }
+                    phaseWritten[phase].countDown();
+                    if (!phaseObserved[phase].await(5, TimeUnit.SECONDS)) {
+                      throw new AssertionError("Observer did not see committed sequence progress");
+                    }
+                  }
+                } catch (Exception e) {
+                  throw new RuntimeException(e);
+                }
+              });
+
+      Future<Long> observer =
+          executor.submit(
+              () -> {
+                start.await();
+                long previousCurrent = -1;
+                long previousNext = 0;
+                long previousSize = 0;
+                boolean previouslyEmpty = true;
+                for (int phase = 0; phase < phases; phase++) {
+                  if (!phaseWritten[phase].await(5, TimeUnit.SECONDS)) {
+                    throw new AssertionError("Writer did not publish the next sequence window");
+                  }
+                  long current = wal.getCurrentSequenceNumber();
+                  long next = wal.getNextSequenceNumber();
+                  long size = wal.size();
+                  boolean empty = wal.isEmpty();
+                  int phaseStart = phase * entriesPerPhase;
+                  int phaseEnd = phaseStart + entriesPerPhase;
+                  assertTrue(current >= phaseStart);
+                  assertTrue(current < phaseEnd);
+                  assertTrue(current >= previousCurrent);
+                  assertTrue(next >= previousNext);
+                  assertTrue(size >= previousSize);
+                  assertFalse(!previouslyEmpty && empty);
+                  previousCurrent = current;
+                  previousNext = next;
+                  previousSize = size;
+                  previouslyEmpty = empty;
+                  phaseObserved[phase].countDown();
+                }
+                return previousCurrent;
+              });
+
+      // when
+      start.countDown();
+      writer.get(10, TimeUnit.SECONDS);
+      long observedSequence = observer.get(10, TimeUnit.SECONDS);
+
+      // then: cross-getter equality is checked only after writer completion.
+      assertEquals(totalEntries - 1L, observedSequence);
+      assertEquals(totalEntries - 1L, wal.getCurrentSequenceNumber());
+      assertEquals(totalEntries, wal.getNextSequenceNumber());
+      assertEquals(totalEntries, wal.size());
+      assertFalse(wal.isEmpty());
+    } finally {
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
 }
