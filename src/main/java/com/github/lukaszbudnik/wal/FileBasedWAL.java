@@ -357,20 +357,24 @@ public class FileBasedWAL implements WriteAheadLog {
     lock.writeLock().lock();
     try {
       ensureActiveFileOpen();
-      long nextSeq = currentSequenceNumber + 1;
-      WALEntry entry = new WALEntry(nextSeq, Instant.now(), data);
+      try {
+        long nextSeq = currentSequenceNumber + 1;
+        WALEntry entry = new WALEntry(nextSeq, Instant.now(), data);
 
-      boolean flushed = writeEntry(entry);
-      currentSequenceNumber = nextSeq;
-      if (flushed) {
-        rotateIfNeeded();
+        boolean flushed = writeEntry(entry);
+        currentSequenceNumber = nextSeq;
+        if (flushed) {
+          rotateIfNeeded();
+        }
+
+        return entry;
+      } catch (IOException | WALException e) {
+        logger.error(
+            "Failed to append entry with sequence {}: {}",
+            currentSequenceNumber + 1,
+            e.getMessage());
+        throw new WALException("Failed to append entry", e);
       }
-
-      return entry;
-    } catch (IOException | WALException e) {
-      logger.error(
-          "Failed to append entry with sequence {}: {}", currentSequenceNumber + 1, e.getMessage());
-      throw new WALException("Failed to append entry", e);
     } finally {
       lock.writeLock().unlock();
     }
@@ -381,40 +385,42 @@ public class FileBasedWAL implements WriteAheadLog {
     lock.writeLock().lock();
     try {
       ensureActiveFileOpen();
-      if (dataList.isEmpty()) {
-        return new ArrayList<>();
-      }
-
-      logger.debug(
-          "Creating batch of {} entries, starting from seq={}",
-          dataList.size(),
-          currentSequenceNumber + 1);
-
-      List<WALEntry> entries = new ArrayList<>(dataList.size());
-      long nextSeq = currentSequenceNumber + 1;
-      long batchStartSeq = nextSeq;
-
-      // Create all entries with consecutive sequence numbers
-      for (ByteBuffer data : dataList) {
-        WALEntry entry = new WALEntry(nextSeq++, Instant.now(), data);
-        entries.add(entry);
-        boolean flushed = writeEntry(entry);
-        currentSequenceNumber = entry.getSequenceNumber();
-        if (flushed) {
-          rotateIfNeeded();
+      try {
+        if (dataList.isEmpty()) {
+          return new ArrayList<>();
         }
+
+        logger.debug(
+            "Creating batch of {} entries, starting from seq={}",
+            dataList.size(),
+            currentSequenceNumber + 1);
+
+        List<WALEntry> entries = new ArrayList<>(dataList.size());
+        long nextSeq = currentSequenceNumber + 1;
+        long batchStartSeq = nextSeq;
+
+        // Create all entries with consecutive sequence numbers
+        for (ByteBuffer data : dataList) {
+          WALEntry entry = new WALEntry(nextSeq++, Instant.now(), data);
+          entries.add(entry);
+          boolean flushed = writeEntry(entry);
+          currentSequenceNumber = entry.getSequenceNumber();
+          if (flushed) {
+            rotateIfNeeded();
+          }
+        }
+
+        logger.debug(
+            "Batch completed: {} entries written (seq={}-{})",
+            entries.size(),
+            batchStartSeq,
+            currentSequenceNumber);
+
+        return entries;
+      } catch (IOException | WALException e) {
+        logger.error("Failed to append batch of {} entries: {}", dataList.size(), e.getMessage());
+        throw new WALException("Failed to append batch", e);
       }
-
-      logger.debug(
-          "Batch completed: {} entries written (seq={}-{})",
-          entries.size(),
-          batchStartSeq,
-          currentSequenceNumber);
-
-      return entries;
-    } catch (IOException | WALException e) {
-      logger.error("Failed to append batch of {} entries: {}", dataList.size(), e.getMessage());
-      throw new WALException("Failed to append batch", e);
     } finally {
       lock.writeLock().unlock();
     }
@@ -928,23 +934,42 @@ public class FileBasedWAL implements WriteAheadLog {
   }
 
   private <T extends Comparable<T>> Publisher<WALEntry> readRange(RangeQuery<T> query) {
-    if (!query.isValidRange()) {
-      return Flux.error(new WALException("Invalid range: from > to"));
-    }
-
-    logger.debug("Reading entries in range: {} to {}", query.getFrom(), query.getTo());
-    metrics.incrementRangeQueries();
-
     return Flux.create(
         sink -> {
+          WALException setupFailure = null;
+          lock.writeLock().lock();
           try {
             try {
-              sync();
+              ensureActiveFileOpen();
             } catch (WALException e) {
-              sink.error(new WALException("Failed to flush page before read", e));
-              return;
+              setupFailure = e;
             }
 
+            if (setupFailure == null && !query.isValidRange()) {
+              setupFailure = new WALException("Invalid range: from > to");
+            }
+
+            if (setupFailure == null) {
+              logger.debug("Reading entries in range: {} to {}", query.getFrom(), query.getTo());
+              metrics.incrementRangeQueries();
+              try {
+                syncOpenFile();
+              } catch (IOException e) {
+                setupFailure = new WALException("Failed to flush page before read", e);
+              } catch (WALException e) {
+                setupFailure = e;
+              }
+            }
+          } finally {
+            lock.writeLock().unlock();
+          }
+
+          if (setupFailure != null) {
+            sink.error(setupFailure);
+            return;
+          }
+
+          try {
             List<Path> overlappingFiles = findOverlappingFiles(query);
             logger.debug("Found {} overlapping files to process", overlappingFiles.size());
 

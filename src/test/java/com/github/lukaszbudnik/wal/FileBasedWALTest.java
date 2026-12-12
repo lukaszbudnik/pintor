@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -11,10 +12,18 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
+import org.reactivestreams.Publisher;
 import reactor.core.Exceptions;
 import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
@@ -521,6 +530,129 @@ class FileBasedWALTest {
     // Test double close - should not throw
     assertDoesNotThrow(() -> freshWal.close());
     assertDoesNotThrow(() -> freshWal.close()); // Second close
+  }
+
+  @Test
+  void operationsAfterCloseFailWithExactWalClosedError() throws Exception {
+    // given
+    Publisher<WALEntry> publisherObtainedBeforeClose = wal.readFrom(0L);
+    WALMetrics metrics = wal.getMetrics();
+    wal.close();
+
+    // when / then: write and lifecycle operations fail with the exact admission error.
+    assertClosed(() -> wal.createAndAppend(ByteBuffer.wrap("single".getBytes())));
+    assertClosed(() -> wal.createAndAppendBatch(List.of(ByteBuffer.wrap("batch".getBytes()))));
+    assertClosed(() -> wal.createAndAppendBatch(List.of()));
+    assertClosed(wal::sync);
+    assertClosed(() -> wal.truncate(Long.MAX_VALUE));
+
+    // All query overloads defer admission until subscription, including publishers created earlier.
+    assertClosedRead(publisherObtainedBeforeClose);
+    assertClosedRead(publisherObtainedBeforeClose);
+    assertClosedRead(wal.readFrom(0L));
+    assertClosedRead(wal.readRange(0L, 1L));
+    assertClosedRead(wal.readFrom(Instant.MIN));
+    assertClosedRead(wal.readRange(Instant.MIN, Instant.MAX));
+    assertClosedRead(wal.readRange(2L, 1L));
+
+    assertDoesNotThrow(wal::close);
+    assertEquals(-1L, wal.getCurrentSequenceNumber());
+    assertEquals(0L, wal.getNextSequenceNumber());
+    assertEquals(0L, wal.size());
+    assertTrue(wal.isEmpty());
+    assertSame(metrics, wal.getMetrics());
+    assertEquals(0L, metrics.getRangeQueries());
+  }
+
+  @Test
+  void concurrentAndRepeatedCloseFlushOnlyOnce() throws Exception {
+    // given
+    AtomicInteger syncCalls = new AtomicInteger();
+    FileBasedWAL closeWal =
+        new FileBasedWAL(tempDir.resolve("concurrent-close")) {
+          @Override
+          void syncCurrentFile() throws java.io.IOException {
+            syncCalls.incrementAndGet();
+            super.syncCurrentFile();
+          }
+        };
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    CountDownLatch start = new CountDownLatch(1);
+
+    try {
+      Future<?> firstClose =
+          executor.submit(
+              () -> {
+                start.await();
+                closeWal.close();
+                return null;
+              });
+      Future<?> secondClose =
+          executor.submit(
+              () -> {
+                start.await();
+                closeWal.close();
+                return null;
+              });
+
+      // when
+      start.countDown();
+      firstClose.get(5, TimeUnit.SECONDS);
+      secondClose.get(5, TimeUnit.SECONDS);
+
+      // then
+      assertEquals(1, syncCalls.get());
+      assertDoesNotThrow(closeWal::close);
+      assertEquals(1, syncCalls.get());
+    } finally {
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+      closeWal.close();
+    }
+  }
+
+  @Test
+  void failedCloseStillRejectsOperationsAsClosedAndRemainsIdempotent() throws Exception {
+    // given
+    AtomicInteger syncCalls = new AtomicInteger();
+    FileBasedWAL failingWal =
+        new FileBasedWAL(tempDir.resolve("failed-close")) {
+          @Override
+          void syncCurrentFile() throws java.io.IOException {
+            syncCalls.incrementAndGet();
+            throw new java.io.IOException("simulated close sync failure");
+          }
+        };
+
+    // when
+    WALException closeFailure = assertThrows(WALException.class, failingWal::close);
+
+    // then
+    assertEquals("Failed to sync WAL during close", closeFailure.getMessage());
+    assertInstanceOf(java.io.IOException.class, closeFailure.getCause());
+    assertEquals(1, syncCalls.get());
+    assertClosed(() -> failingWal.createAndAppend(ByteBuffer.wrap("after-failure".getBytes())));
+    assertClosed(() -> failingWal.createAndAppendBatch(List.of()));
+    assertClosed(failingWal::sync);
+    assertClosedRead(failingWal.readFrom(0L));
+    assertClosed(() -> failingWal.truncate(Long.MAX_VALUE));
+    assertDoesNotThrow(failingWal::close);
+    assertEquals(1, syncCalls.get());
+  }
+
+  private static void assertClosed(Executable operation) {
+    WALException failure = assertThrows(WALException.class, operation);
+    assertEquals("WAL is closed", failure.getMessage());
+  }
+
+  private static void assertClosedRead(Publisher<WALEntry> publisher) {
+    StepVerifier.create(publisher)
+        .expectErrorSatisfies(
+            error -> {
+              assertInstanceOf(WALException.class, error);
+              assertEquals("WAL is closed", error.getMessage());
+            })
+        .verify(Duration.ofSeconds(2));
   }
 
   @Test
