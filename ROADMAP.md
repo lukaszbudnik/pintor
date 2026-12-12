@@ -137,6 +137,8 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - [ ] Binary payloads filled with `0x01` bytes do not confuse `truncate()`.
 - [ ] `truncate()` never leaves `currentFile` pointing to a deleted file; subsequent appends and restarts recover cleanly.
 
+**Known limitation:** Full truncation can leave only an empty active segment; reopening then reuses sequence `0`, which can cause checkpoint consumers to skip data. This is a separate recovery defect relevant to the [“subsequent appends and restarts recover cleanly” criterion above](#13-fix-truncate-to-use-o1-page-headers-and-protect-the-active-wal-file-), characterized by [`knownLimitation_fullTruncateThenReopenReusesSequenceZero`](src/test/java/com/github/lukaszbudnik/wal/FileBasedWALTest.java#L621).
+
 ### 1.4 Crash-safe recovery & exclusive directory locking ⬜
 
 **Problem:**
