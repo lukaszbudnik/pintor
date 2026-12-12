@@ -973,9 +973,9 @@ public class FileBasedWAL implements WriteAheadLog {
       metrics.incrementRangeQueries();
     }
 
-    ReadHolder holder = new ReadHolder();
     return Flux.create(
         sink -> {
+          ReadHolder holder = new ReadHolder();
           try {
             sink.onCancel(() -> cancelReadHolder(holder));
             sink.onDispose(() -> releaseReadHolderOnDispose(holder));
@@ -1141,13 +1141,19 @@ public class FileBasedWAL implements WriteAheadLog {
   }
 
   private IOException releaseReadHolder(ReadHolder holder) {
+    IOException cleanupFailure;
+    IOException retryFailure;
     lock.writeLock().lock();
     try {
-      IOException cleanupFailure = releaseReadHolderLocked(holder);
-      return combineFailures(cleanupFailure, retryRetiredCleanupLocked());
+      cleanupFailure = releaseReadHolderLocked(holder);
+      retryFailure = retryRetiredCleanupLocked();
     } finally {
       lock.writeLock().unlock();
     }
+    if (retryFailure != null) {
+      logger.warn("Failed to retry pending retired WAL read storage cleanup", retryFailure);
+    }
+    return cleanupFailure;
   }
 
   private IOException releaseReadHolderLocked(ReadHolder holder) {
@@ -1854,7 +1860,8 @@ public class FileBasedWAL implements WriteAheadLog {
       flushCurrentPage();
       IOException pendingCleanupFailure = retryRetiredCleanupLocked();
       if (pendingCleanupFailure != null) {
-        throw pendingCleanupFailure;
+        logger.warn(
+            "Failed to retry pending retired WAL read storage cleanup", pendingCleanupFailure);
       }
 
       // Find files that can be completely removed
