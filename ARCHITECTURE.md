@@ -36,7 +36,8 @@ WriteAheadLog (public interface, extends AutoCloseable)
 ├── wal-0.log   (collection of fixed-size pages; rotated once size >= maxFileSize)
 ├── wal-1.log
 ├── wal-2.log
-└── ...
+├── ...
+└── .pintor-read-retired/   (temporary retired segments held by in-flight readers)
 ```
 
 - **Default `maxFileSize`**: `64MB` (`64 * 1024 * 1024` bytes, stored as `int`).
@@ -200,52 +201,88 @@ sequenceDiagram
 
 ## Read Path & Query Architecture
 
-`readFrom(...)` and `readRange(...)` build a `RangeQuery<Long>` or `RangeQuery<Instant>` and return a `Flux<WALEntry>` created via `Flux.create(..., FluxSink.OverflowStrategy.BUFFER)`.
+`readFrom(...)` and `readRange(...)` return a reusable `Publisher<WALEntry>` backed by
+`Flux.create(..., FluxSink.OverflowStrategy.BUFFER)`. Each subscription gets its own read holder and
+captures a separate view; constructing a publisher alone does not capture files or perform I/O. A
+valid range increments `rangeQueries` once when the publisher is created, preserving the existing
+metric meaning.
 
 When subscribed:
-1. **Pre-read sync:** Calls `sync()` to flush any buffered page to disk (even if the query targets older files).
-2. **Level 1 — File-level binary search (`findOverlappingFiles`):**
-   - Copies `walFiles.values()` (filtering to existing files) and runs two binary searches (`findFirstOverlappingFile` and `findLastOverlappingFile`) using each probed file's first and last 45-byte page headers.
-   - Complexity: `O(log(files))`.
-   - Current caveats ([ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)): each binary-search step opens the candidate `RandomAccessFile` up to twice (`fileOverlapsRange()` and `getFileRange()`), and `metrics.filesScanned` is incremented by a formula (`ceil(2 * log2(totalFiles))`) rather than the actual probe count.
-3. **Level 2 — Page iteration within overlapping files (`emitEntriesFromFile`):**
-   - **Currently linear `O(pages)`:** loops `offset = 0; offset + 45 <= fileSize; offset += pageSize`, reading and validating every 45-byte page header in the file.
-   - For non-spanning pages (`NO_CONTINUATION`), skips reading the page body unless `query.headerOverlapsRange(header)` is true.
-   - For spanning and mixed pages, `SpanningReadState` tracks exact spanning byte boundaries (`25 + dataLength` from `FIRST_PART`), processes `LAST_PART` before complete entries and any trailing `FIRST_PART`, filters mixed-page spanning entries via `RangeQuery.headerEndInRange(header)`, skips disk reads on out-of-range `MIDDLE_PART` and pure `LAST_PART` pages, allocates an exact-sized `byte[]` reassembly buffer only when `totalEntrySize <= maxRemainingPayloadBytes` (zero allocation on forged/truncated headers), slices spanning payloads zero-copy via `WALEntry.deserializeOwned(byte[])`, allocates `pageScratch` lazily while avoiding redundant sequential `seek()` calls, and deserializes/CRC-validates overlapping complete entries via slice-based `WALEntry.deserialize(byte[], int, int)`.
-   - Page-level binary search is **not yet implemented** ([ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)).
-4. **Streaming & backpressure:**
-   - Entries are emitted synchronously in a tight loop inside `Flux.create(..., BUFFER)`. Downstream `request(n)` backpressure does not throttle disk I/O; excess entries are buffered in heap memory ([ROADMAP.md §2.2](ROADMAP.md#22-honor-reactive-streams-backpressure-in-readrange--readfrom-)).
+1. **Admission and snapshot:** Under `lock.writeLock()`, the reader checks that the WAL is open,
+   validates the range, flushes the active page, snapshots the ordered live segment identities and
+   their committed lengths, selects overlapping segments with the file-level binary search, and
+   pins those selected identities before releasing the lock. A missing file in this captured view
+   is an error with path context, not silently filtered out.
+2. **File selection:** `findOverlappingFiles()` runs two binary searches
+   (`findFirstOverlappingFile` and `findLastOverlappingFile`) over the captured view using the first
+   and last 45-byte page headers. Captured segment lengths are used for every probe and for later
+   parsing. File selection remains `O(log(files))`; the two-probe and file-scan metric details
+   tracked in [ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)
+   remain outstanding.
+3. **Bounded page reads:** `emitEntriesFromFile()` scans page headers linearly (`O(pages)`) up to
+   the captured length. It copies blocks of multiple pages, targeting 64 KiB and always at least
+   one configured page. Each block resolves the segment's current path and copies bytes under a
+   short `lock.readLock()` hold; the file handle is closed before unlocking. Blocks never cross the
+   captured length. Header-only skips remain in place for pages that cannot overlap the query; page
+   payloads are read on demand. Spanning parser state and CRC validation continue across blocks.
+4. **Callbacks outside locks:** `sink.next`, `sink.error`, and `sink.complete` run after read locks
+   are released. A downstream callback can append, sync, read, truncate, or close the WAL without
+   a read-lock reentry deadlock.
+5. **Registration release:** Completion, error, and cancellation release each subscription's pins
+   once. A producer `finally` is a backstop. If truncation removes a selected closed segment, it
+   moves it to `.pintor-read-retired/` while pinned; the last release deletes it. A later open
+   removes strictly recognized abandoned regular files from this private directory.
+
+Downstream demand still does not throttle disk reads: the source emits synchronously through
+`Flux.create(..., BUFFER)` and may buffer entries in heap memory ([ROADMAP.md §2.2](ROADMAP.md#22-honor-reactive-streams-backpressure-in-readrange--readfrom-)).
 
 ### Query Complexity (Actual vs Planned)
 
-| Stage | Current Implementation (`1.1.0`) | Planned ([ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)) |
+| Stage | Current implementation | Planned ([ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)) |
 |---|---|---|
-| Finding overlapping WAL files | `O(log(files))` binary search | `O(log(files))` single-probe / cached |
-| Scanning page headers per file | `O(pages)` linear scan | `O(log(pages))` binary search |
-| Reading matching page data | `O(matching_pages)` | `O(matching_pages)` |
+| Finding overlapping WAL files | `O(log(files))` binary search over a locked snapshot | `O(log(files))` single-probe / cached |
+| Scanning page headers per file | `O(pages)` linear scan bounded by the snapshot length | `O(log(pages))` binary search |
+| Reading matching page data | Bounded multi-page blocks; only overlapping payloads | `O(matching_pages)` |
 
 ---
 
 ## Recovery Architecture
 
 On construction, `FileBasedWAL.initialize()`:
-1. Discovers `wal-*.log` files in `walDirectory`, extracts each integer index, inserts into `TreeMap<Integer, Path> walFiles`, and tracks `currentFileIndex = max(index)`.
-2. Calls `recoverFromLastFile()` on `walFiles.get(currentFileIndex)`:
+1. Inspects the literal `.pintor-read-retired/` directory without following symlinks. It deletes
+   only regular files whose names match the generated lowercase UUID and canonical non-negative
+   segment index. Unknown files, directories, and symlinks are preserved. It removes the private
+   directory only when empty and reports I/O failures with path context.
+2. Discovers `wal-*.log` files in `walDirectory`, extracts each integer index, inserts segment
+   identities into `TreeMap<Integer, WALSegment> walFiles`, and tracks
+   `currentFileIndex = max(index)`.
+3. Calls `recoverFromLastFile()` on `walFiles.get(currentFileIndex)`:
    - If no files exist, starts with `currentSequenceNumber = -1`.
    - If the newest file has `fileSize == 0`, sets `currentSequenceNumber = -1` (known bug if a crash occurs right after rotation created a new empty file — [ROADMAP.md §1.4](ROADMAP.md#14-crash-safe-recovery--exclusive-directory-locking-)).
    - If `fileSize >= pageSize && fileSize % pageSize == 0`, seeks directly to `fileSize - pageSize` (`O(1)`), deserializes the 45-byte `WALPageHeader` (validating magic number and header CRC32), verifies `header.getPageSizeKB() == pageSizeKB`, and restores `currentSequenceNumber = header.getLastSequence()`.
    - If the file is not page-aligned (e.g., partial/torn page write during a crash), throws `WALException("WAL file error: File is not page-aligned.")` ([ROADMAP.md §1.4](ROADMAP.md#14-crash-safe-recovery--exclusive-directory-locking-)).
-3. Opens `wal-{currentFileIndex}.log` in `"rw"` mode, seeks to end of file, initializes `currentFileLength` from the file's length, and prepares an empty in-memory page buffer.
+4. Opens `wal-{currentFileIndex}.log` in `"rw"` mode, seeks to end of file, initializes
+   `currentFileLength` from the file's length, and prepares an empty in-memory page buffer.
 
 ---
 
 ## Truncation Architecture
 
 `truncate(long upToSequenceNumber)` operates at **whole-file granularity** under `lock.writeLock()`:
-- Flushes buffered pages, iterates `walFiles` (skipping the active `currentFileIndex`), calls `findMaxSequenceInFile(filePath)`, and deletes closed segments where `maxSeqInFile != -1 && maxSeqInFile < upToSequenceNumber`, removing them from `walFiles`.
+- Flushes buffered pages, iterates `walFiles` (skipping the active `currentFileIndex`), calls
+  `findMaxSequenceInFile(filePath)`, and removes closed segments where
+  `maxSeqInFile != -1 && maxSeqInFile < upToSequenceNumber` from `walFiles`.
+- If a removed segment has no reader pins, it is deleted immediately. Otherwise it is moved under
+  `.pintor-read-retired/` to a generated UUID/index filename. Same-filesystem atomic move is
+  preferred; when unsupported, a complete copy is made before unlinking the canonical path. The
+  retired path is published only after the move or copy succeeds.
+- An in-flight subscription continues its captured view through the retired path. When its last
+  pin is released, the retired file is deleted. Cleanup failures are retained for retry; unrelated
+  reads and truncations log pending global cleanup failures and continue. Startup cleanup reclaims
+  abandoned private files after a crash.
+- Truncation does not lower `currentSequenceNumber`, `size()`, or change `isEmpty()`.
 - **Current limitations ([ROADMAP.md §1.3](ROADMAP.md#13-fix-truncate-to-use-o1-page-headers-and-protect-the-active-wal-file-)):**
   - `findMaxSequenceInFile()` scans the file byte-by-byte looking for `DATA_ENTRY == 1` instead of reading the last 45-byte page header in `O(1)`.
-  - `truncate()` does not update `size()` / `isEmpty()` ([ROADMAP.md §1.2](ROADMAP.md#12-fix-read-concurrency-visibility-size-and-post-close-safety-)).
 
 ---
 
@@ -253,12 +290,12 @@ On construction, `FileBasedWAL.initialize()`:
 
 `FileBasedWAL` holds a `ReentrantReadWriteLock`:
 
-- **Guarded by `lock.writeLock()`:** `createAndAppend()`, `createAndAppendBatch()`, `sync()`, `truncate()`, `close()`.
-- **Currently unguarded (known gaps tracked in [ROADMAP.md §1.2](ROADMAP.md#12-fix-read-concurrency-visibility-size-and-post-close-safety-)):**
-  - `readRange()` and `findOverlappingFiles()` do **not** acquire `lock.readLock()` while reading the non-thread-safe `TreeMap walFiles` or opening files, which can race with `rotateFile()` and `truncate()`.
-  - `currentSequenceNumber` is a plain non-`volatile` `long` read without locking in `getCurrentSequenceNumber()`, `getNextSequenceNumber()`, `size()`, and `isEmpty()`.
-  - Write-locked operations (`createAndAppend()`, `createAndAppendBatch()`, `sync()`, `truncate()`, and `readRange()`/`readFrom()` via pre-read `sync()`) reject calls after `close()` or a failed rotation with `WALException`; read-only accessors (`getCurrentSequenceNumber()`, `getNextSequenceNumber()`, `size()`, `isEmpty()`, `getMetrics()`) remain unguarded until [ROADMAP.md §1.2](ROADMAP.md#12-fix-read-concurrency-visibility-size-and-post-close-safety-).
-  - No OS file lock prevents two JVM processes/instances from opening the same directory simultaneously ([ROADMAP.md §1.4](ROADMAP.md#14-crash-safe-recovery--exclusive-directory-locking-)).
+- **Guarded by `lock.writeLock()`:** append, batch append, sync, truncate, close, read admission/sync/snapshot/pinning, and holder release/retirement decisions.
+- **Guarded by `lock.readLock()`:** short resolution-and-copy operations for each page block or deferred page payload. The read lock is never held while invoking downstream callbacks.
+- `currentSequenceNumber` is `volatile`. Writers publish accepted single entries and each accepted batch member at the existing write-locked commit points. Each public getter reads the field once; close logging reads the segment map and sequence while holding the write lock.
+- `close()` marks the WAL closed and invalidates active read registrations under the write lock, without waiting for user callbacks. A reader may emit bytes already copied into its current block, then receives `WALException("WAL is closed")` before another disk block is copied. Operations admitted after close fail with that message; read publishers deliver it on subscription. Read-only accessors and the metrics object remain available.
+- `size()` is the cumulative sequence count (`currentSequenceNumber + 1`), and `isEmpty()` means no sequence has been assigned (`currentSequenceNumber == -1`). Neither changes on truncate. A fully trimmed log can therefore replay no entries while reporting a positive size and `isEmpty() == false`.
+- No OS file lock prevents two JVM processes/instances from opening the same directory simultaneously ([ROADMAP.md §1.4](ROADMAP.md#14-crash-safe-recovery--exclusive-directory-locking-)).
 
 ---
 

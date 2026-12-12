@@ -8,8 +8,10 @@ import org.reactivestreams.Publisher;
 /**
  * Interface defining the contract for Write Ahead Log implementations.
  *
- * <p>A Write Ahead Log ensures durability by writing all changes to persistent storage before they
- * are applied to the main data structure.
+ * <p>A Write Ahead Log assigns an ordered sequence to appended entries and supports replay from
+ * sequence numbers or timestamps. Read publishers capture their view when each subscription starts;
+ * finish or cancel subscriptions before closing the WAL because an in-flight read can signal {@code
+ * WALException("WAL is closed")} if it needs another disk block after close.
  */
 public interface WriteAheadLog extends AutoCloseable {
 
@@ -41,41 +43,51 @@ public interface WriteAheadLog extends AutoCloseable {
   void sync() throws WALException;
 
   /**
-   * Read entries starting from the given sequence number
+   * Read entries starting from the given sequence number. Each subscription reads the retained
+   * segments and committed lengths captured after its pre-read sync; appends after that snapshot
+   * appear only in later subscriptions.
    *
    * @param fromSequenceNumber the starting sequence number (inclusive)
-   * @return publisher of entries
+   * @return publisher of entries; admission and closed-state errors are delivered on subscription
    */
   Publisher<WALEntry> readFrom(long fromSequenceNumber);
 
   /**
-   * Read entries in a sequence number range
+   * Read entries in a sequence number range. Each subscription reads the retained segments and
+   * committed lengths captured after its pre-read sync; appends after that snapshot appear only in
+   * later subscriptions.
    *
    * @param fromSequenceNumber the starting sequence number (inclusive)
    * @param toSequenceNumber the ending sequence number (inclusive)
-   * @return publisher of entries
+   * @return publisher of entries; admission and closed-state errors are delivered on subscription
    */
   Publisher<WALEntry> readRange(long fromSequenceNumber, long toSequenceNumber);
 
   /**
-   * Read entries starting from the given timestamp
+   * Read entries starting from the given timestamp. Each subscription reads the retained segments
+   * and committed lengths captured after its pre-read sync; appends after that snapshot appear only
+   * in later subscriptions.
    *
    * @param fromTimestamp the starting timestamp (inclusive)
-   * @return publisher of entries with timestamps >= fromTimestamp
+   * @return publisher of entries with timestamps >= fromTimestamp; admission and closed-state
+   *     errors are delivered on subscription
    */
   Publisher<WALEntry> readFrom(Instant fromTimestamp);
 
   /**
-   * Read entries in a timestamp range
+   * Read entries in a timestamp range. Each subscription reads the retained segments and committed
+   * lengths captured after its pre-read sync; appends after that snapshot appear only in later
+   * subscriptions.
    *
    * @param fromTimestamp the starting timestamp (inclusive)
    * @param toTimestamp the ending timestamp (inclusive)
-   * @return publisher of entries with timestamps in the specified range
+   * @return publisher of entries with timestamps in the specified range; admission and closed-state
+   *     errors are delivered on subscription
    */
   Publisher<WALEntry> readRange(Instant fromTimestamp, Instant toTimestamp);
 
   /**
-   * Get the current sequence number (last written entry)
+   * Get the latest committed sequence number visible to this call (the last written entry)
    *
    * @return the current sequence number, or -1 if no entries exist
    */
@@ -89,8 +101,9 @@ public interface WriteAheadLog extends AutoCloseable {
   long getNextSequenceNumber();
 
   /**
-   * Truncate the log up to the given sequence number (exclusive) This is typically called after a
-   * checkpoint to remove old entries
+   * Truncate the log up to the given sequence number (exclusive). This removes whole closed
+   * segments below the cutoff and does not change sequence allocation, {@link #size()}, or {@link
+   * #isEmpty()}. A read already using a removed segment may finish its captured view.
    *
    * @param upToSequenceNumber entries before this sequence number will be removed
    * @throws WALException if the operation fails
@@ -98,16 +111,17 @@ public interface WriteAheadLog extends AutoCloseable {
   void truncate(long upToSequenceNumber) throws WALException;
 
   /**
-   * Get the total number of entries in the WAL
+   * Get the cumulative number of entries assigned in this instance's sequence history
    *
-   * @return the number of entries
+   * @return {@code getCurrentSequenceNumber() + 1}; truncation does not reduce this count
    */
   long size();
 
   /**
-   * Check if the WAL is empty
+   * Check if this instance has assigned no sequence numbers
    *
-   * @return true if empty, false otherwise
+   * @return {@code true} only when {@link #getCurrentSequenceNumber()} is {@code -1}; this does not
+   *     describe how many entries remain replayable after truncation
    */
   boolean isEmpty();
 
