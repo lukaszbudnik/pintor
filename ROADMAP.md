@@ -102,7 +102,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - [x] All disabled/stubbed assertions in `SpanningEntryTest` and `ContinuationFlagTest` are restored and passing.
 - [x] Existing `BackwardCompatibilityTest` fixtures continue to pass.
 
-### 1.2 Fix read concurrency, visibility, `size()`, and post-`close()` safety ⬜
+### 1.2 Fix read concurrency, visibility, `size()`, and post-`close()` safety 🟨
 
 **Problem:**
 - `readRange()` and `findOverlappingFiles()` iterate the non-thread-safe `TreeMap` `walFiles` and read WAL files **without acquiring `lock.readLock()`** (contradicting `ARCHITECTURE.md`). Concurrent `rotateFile()` (`walFiles.put`) or `truncate()` (`walFiles.remove` + `Files.deleteIfExists`) can trigger `ConcurrentModificationException` or `NoSuchFileException`.
