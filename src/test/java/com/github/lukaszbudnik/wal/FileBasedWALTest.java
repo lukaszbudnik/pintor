@@ -419,11 +419,10 @@ class FileBasedWALTest {
   }
 
   @Test
-  void knownLimitation_fullTruncateThenReopenReusesSequenceZero() throws Exception {
+  void fullTruncatePreservesCumulativeSizeInCurrentInstanceWithEmptyActiveFile() throws Exception {
     // given
     wal.close();
-    Path emptyTailDirectory = tempDir.resolve("empty-tail");
-    wal = new FileBasedWAL(emptyTailDirectory, 4096, (byte) 4);
+    wal = new FileBasedWAL(tempDir.resolve("empty-tail"), 4096, (byte) 4);
     byte[] pagePayload = new byte[4026];
     Arrays.fill(pagePayload, (byte) 9);
     wal.createAndAppend(ByteBuffer.wrap(pagePayload));
@@ -431,18 +430,31 @@ class FileBasedWALTest {
     assertEquals(1, Flux.from(wal.readFrom(0)).collectList().block().size());
     wal.truncate(Long.MAX_VALUE);
 
-    // The full-truncate/reopen reset is a known limitation described in README Known Limitations.
+    // then: only the empty active segment remains, but this instance keeps its cumulative count.
     assertTrue(Flux.from(wal.readFrom(0)).collectList().block().isEmpty());
     assertEquals(1L, wal.size());
     assertFalse(wal.isEmpty());
     assertEquals(0L, wal.getCurrentSequenceNumber());
     assertEquals(1L, wal.getNextSequenceNumber());
+  }
+
+  @Test
+  void knownLimitation_fullTruncateThenReopenReusesSequenceZero() throws Exception {
+    // given
+    wal.close();
+    Path emptyTailDirectory = tempDir.resolve("empty-tail-reopen");
+    wal = new FileBasedWAL(emptyTailDirectory, 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 9);
+    wal.createAndAppend(ByteBuffer.wrap(pagePayload));
+    wal.truncate(Long.MAX_VALUE);
 
     // when: reopen with only the empty active segment remaining
     wal.close();
     wal = new FileBasedWAL(emptyTailDirectory, 4096, (byte) 4);
 
-    // then: v1 has no persisted high-water mark, so this characterization captures sequence reuse.
+    // The reopen reset is a known limitation described in README Known Limitations.
+    // Then: v1 has no persisted high-water mark, so this captures sequence reuse.
     assertTrue(Flux.from(wal.readFrom(0)).collectList().block().isEmpty());
     assertEquals(0L, wal.size());
     assertTrue(wal.isEmpty());
