@@ -3,10 +3,13 @@ package com.github.lukaszbudnik.wal;
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 import org.reactivestreams.Publisher;
 import org.slf4j.Logger;
@@ -35,6 +38,9 @@ public class FileBasedWAL implements WriteAheadLog {
   private static final String RETIRED_READ_DIRECTORY = ".pintor-read-retired";
   private static final String RETIRED_READ_FILE_PREFIX = "read-";
   private static final String RETIRED_READ_FILE_SUFFIX = ".retired";
+  private static final Pattern RETIRED_READ_FILE_NAME_PATTERN =
+      Pattern.compile(
+          "^read-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-([0-9]+)\\.retired$");
   private static final int DEFAULT_MAX_FILE_SIZE = 64 * 1024 * 1024; // 64MB
   private static final byte DEFAULT_PAGE_SIZE_KB = 8; // 8KB pages
   private static final int READ_BLOCK_TARGET_BYTES = 64 * 1024;
@@ -148,6 +154,7 @@ public class FileBasedWAL implements WriteAheadLog {
 
   private void initialize() throws IOException, WALException {
     logger.debug("Starting WAL initialization in directory: {}", walDirectory);
+    cleanupAbandonedRetiredSegments();
 
     // Discover existing WAL files
     int discoveredFiles = 0;
@@ -175,6 +182,76 @@ public class FileBasedWAL implements WriteAheadLog {
 
     // Open or create current file
     openCurrentFile(currentFileIndex);
+  }
+
+  private void cleanupAbandonedRetiredSegments() throws IOException {
+    Path retiredDirectory = walDirectory.resolve(RETIRED_READ_DIRECTORY);
+    BasicFileAttributes directoryAttributes;
+    try {
+      directoryAttributes =
+          Files.readAttributes(
+              retiredDirectory, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    } catch (NoSuchFileException e) {
+      return;
+    } catch (IOException e) {
+      throw new IOException("Failed to inspect retired WAL read directory " + retiredDirectory, e);
+    }
+
+    // Keep symlinks and other unexpected objects untouched; never traverse them.
+    if (!directoryAttributes.isDirectory()) {
+      return;
+    }
+
+    try (DirectoryStream<Path> retiredFiles = Files.newDirectoryStream(retiredDirectory)) {
+      for (Path retiredFile : retiredFiles) {
+        if (!isGeneratedRetiredReadFileName(retiredFile.getFileName().toString())) {
+          continue;
+        }
+
+        BasicFileAttributes fileAttributes;
+        try {
+          fileAttributes =
+              Files.readAttributes(
+                  retiredFile, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException e) {
+          continue;
+        } catch (IOException e) {
+          throw new IOException("Failed to inspect retired WAL segment " + retiredFile, e);
+        }
+        if (!fileAttributes.isRegularFile()) {
+          continue;
+        }
+
+        try {
+          Files.delete(retiredFile);
+        } catch (IOException e) {
+          throw new IOException("Failed to remove abandoned retired WAL segment " + retiredFile, e);
+        }
+      }
+    } catch (IOException e) {
+      throw new IOException("Failed to scan retired WAL read directory " + retiredDirectory, e);
+    }
+
+    try {
+      Files.deleteIfExists(retiredDirectory);
+    } catch (DirectoryNotEmptyException ignored) {
+      // Unknown files and directories are intentionally preserved.
+    } catch (IOException e) {
+      throw new IOException("Failed to remove retired WAL read directory " + retiredDirectory, e);
+    }
+  }
+
+  private static boolean isGeneratedRetiredReadFileName(String fileName) {
+    Matcher matcher = RETIRED_READ_FILE_NAME_PATTERN.matcher(fileName);
+    if (!matcher.matches()) {
+      return false;
+    }
+    try {
+      int segmentIndex = Integer.parseInt(matcher.group(2));
+      return segmentIndex >= 0 && Integer.toString(segmentIndex).equals(matcher.group(2));
+    } catch (NumberFormatException e) {
+      return false;
+    }
   }
 
   private int extractFileIndex(String fileName) {

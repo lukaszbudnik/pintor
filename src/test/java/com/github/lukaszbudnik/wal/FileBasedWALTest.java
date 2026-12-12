@@ -13,6 +13,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -484,6 +485,116 @@ class FileBasedWALTest {
     // then: the failed subscription released its registration and the retired namespace is empty.
     assertFalse(Files.exists(closedSegment));
     assertFalse(Files.exists(tempDir.resolve(".pintor-read-retired")));
+  }
+
+  @Test
+  void reopenDeletesOnlyRecognizedRetiredFilesAndPreservesUnknownChildren() throws Exception {
+    // given: a crash after the canonical segment was moved into the private namespace.
+    wal.close();
+    Path directory = tempDir.resolve("startup-retirement");
+    Path rollbackCopy = tempDir.resolve("startup-retirement-rollback");
+    Files.createDirectories(rollbackCopy);
+    FileBasedWAL seed = new FileBasedWAL(directory, 3 * 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 41);
+    for (int i = 0; i < 3; i++) {
+      seed.createAndAppend(ByteBuffer.wrap(pagePayload));
+    }
+    seed.createAndAppend(ByteBuffer.wrap("active-tail".getBytes()));
+    seed.sync();
+    seed.close();
+
+    Path canonicalSegment = directory.resolve("wal-0.log");
+    byte[] rollbackBytes = Files.readAllBytes(canonicalSegment);
+    Path rollbackSegment = rollbackCopy.resolve("wal-0.log");
+    Files.copy(canonicalSegment, rollbackSegment);
+    Path retiredDirectory = directory.resolve(".pintor-read-retired");
+    Files.createDirectories(retiredDirectory);
+    Path movedRetiredFile = retiredDirectory.resolve(retiredFileName(0));
+    Files.move(canonicalSegment, movedRetiredFile);
+
+    Path otherRetiredFile = retiredDirectory.resolve(retiredFileName(99));
+    Files.write(otherRetiredFile, new byte[] {9, 8, 7});
+    Path malformedRetiredFile = retiredDirectory.resolve("read-not-a-uuid-100.retired");
+    Files.write(malformedRetiredFile, new byte[] {6, 5, 4});
+    Path leadingZeroRetiredFile =
+        retiredDirectory.resolve("read-" + UUID.randomUUID() + "-0101.retired");
+    Files.write(leadingZeroRetiredFile, new byte[] {3, 2, 1});
+    Path unrelatedFile = retiredDirectory.resolve("notes.txt");
+    Files.write(unrelatedFile, new byte[] {1, 2, 3});
+    Path recognizedDirectory = retiredDirectory.resolve(retiredFileName(100));
+    Files.createDirectory(recognizedDirectory);
+    Path directoryChild = recognizedDirectory.resolve("preserve-me");
+    Files.write(directoryChild, new byte[] {4, 5, 6});
+    Path symlinkTarget = tempDir.resolve("outside-retired-target");
+    Files.write(symlinkTarget, new byte[] {7, 7, 7});
+    Path recognizedSymlink = retiredDirectory.resolve(retiredFileName(101));
+    boolean symlinkSupported = false;
+    try {
+      Files.createSymbolicLink(recognizedSymlink, symlinkTarget);
+      symlinkSupported = true;
+    } catch (UnsupportedOperationException | java.io.IOException | SecurityException ignored) {
+      // Some test filesystems do not support symbolic links.
+    }
+
+    // when: reopen twice; startup cleanup is idempotent and only removes owned regular files.
+    for (int reopen = 0; reopen < 2; reopen++) {
+      try (FileBasedWAL reopened = new FileBasedWAL(directory, 3 * 4096, (byte) 4)) {
+        assertEquals(3L, reopened.getCurrentSequenceNumber());
+        List<WALEntry> entries =
+            Flux.from(reopened.readFrom(0L)).collectList().block(Duration.ofSeconds(5));
+        assertEquals(List.of(3L), sequences(entries));
+        assertEquals("active-tail", new String(entries.get(0).getDataAsBytes()));
+        assertFalse(Files.exists(movedRetiredFile));
+        assertFalse(Files.exists(otherRetiredFile));
+        assertTrue(Files.exists(malformedRetiredFile));
+        assertTrue(Files.exists(leadingZeroRetiredFile));
+        assertTrue(Files.exists(unrelatedFile));
+        assertTrue(Files.isDirectory(recognizedDirectory));
+        assertArrayEquals(new byte[] {4, 5, 6}, Files.readAllBytes(directoryChild));
+        if (symlinkSupported) {
+          assertTrue(Files.isSymbolicLink(recognizedSymlink));
+          assertTrue(Files.exists(recognizedSymlink, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+          assertArrayEquals(new byte[] {7, 7, 7}, Files.readAllBytes(symlinkTarget));
+        }
+      }
+    }
+
+    // then: the independent rollback copy still has the untouched canonical bytes.
+    assertArrayEquals(rollbackBytes, Files.readAllBytes(rollbackSegment));
+  }
+
+  @Test
+  void reopenRemovesRetiredDirectoryWhenRecognizedFilesWereItsOnlyContents() throws Exception {
+    // given
+    wal.close();
+    Path directory = tempDir.resolve("empty-retirement");
+    FileBasedWAL seed = new FileBasedWAL(directory, 3 * 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 43);
+    for (int i = 0; i < 3; i++) {
+      seed.createAndAppend(ByteBuffer.wrap(pagePayload));
+    }
+    seed.createAndAppend(ByteBuffer.wrap("active-tail".getBytes()));
+    seed.sync();
+    seed.close();
+    Path canonicalSegment = directory.resolve("wal-0.log");
+    Path retiredDirectory = directory.resolve(".pintor-read-retired");
+    Files.createDirectories(retiredDirectory);
+    Path retiredFile = retiredDirectory.resolve(retiredFileName(0));
+    Files.move(canonicalSegment, retiredFile);
+
+    // when
+    try (FileBasedWAL reopened = new FileBasedWAL(directory, 3 * 4096, (byte) 4)) {
+      // then
+      assertFalse(Files.exists(retiredFile));
+      assertFalse(Files.exists(retiredDirectory));
+      assertEquals(List.of(3L), sequences(Flux.from(reopened.readFrom(0L)).collectList().block()));
+    }
+  }
+
+  private static String retiredFileName(int segmentIndex) {
+    return "read-" + UUID.randomUUID() + "-" + segmentIndex + ".retired";
   }
 
   @Test
