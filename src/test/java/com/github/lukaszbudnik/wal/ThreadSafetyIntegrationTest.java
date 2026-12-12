@@ -15,6 +15,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.reactivestreams.Publisher;
 import reactor.core.Exceptions;
 import reactor.core.publisher.Flux;
 
@@ -428,6 +429,13 @@ class ThreadSafetyIntegrationTest {
     }
     localWal.createAndAppend(ByteBuffer.wrap("active-seed".getBytes()));
     localWal.sync();
+    Publisher<WALEntry> sharedPublisher = localWal.readFrom(0L);
+    List<WALEntry> firstSequentialRead =
+        Flux.from(sharedPublisher).collectList().block(Duration.ofSeconds(5));
+    List<WALEntry> secondSequentialRead =
+        Flux.from(sharedPublisher).collectList().block(Duration.ofSeconds(5));
+    assertEquals(List.of(0L, 1L, 2L, 3L), sequences(firstSequentialRead));
+    assertEquals(List.of(0L, 1L, 2L, 3L), sequences(secondSequentialRead));
 
     CountDownLatch pausedReaders = new CountDownLatch(2);
     CountDownLatch releaseCancelledReader = new CountDownLatch(1);
@@ -437,10 +445,18 @@ class ThreadSafetyIntegrationTest {
     ExecutorService executor = newDaemonExecutor(3);
     Future<List<WALEntry>> cancelledReader =
         submitPausedRead(
-            executor, localWal, pausedReaders, releaseCancelledReader, cancelledReaderFinished);
+            executor,
+            sharedPublisher,
+            pausedReaders,
+            releaseCancelledReader,
+            cancelledReaderFinished);
     Future<List<WALEntry>> survivingReader =
         submitPausedRead(
-            executor, localWal, pausedReaders, releaseSurvivingReader, survivingReaderFinished);
+            executor,
+            sharedPublisher,
+            pausedReaders,
+            releaseSurvivingReader,
+            survivingReaderFinished);
 
     try {
       assertTrue(pausedReaders.await(5, TimeUnit.SECONDS));
@@ -515,6 +531,16 @@ class ThreadSafetyIntegrationTest {
                       .doOnNext(
                           entry -> {
                             if (entry.getSequenceNumber() == 0L) {
+                              try {
+                                localWal.createAndAppend(ByteBuffer.wrap(pagePayload));
+                                localWal.createAndAppend(ByteBuffer.wrap(pagePayload));
+                                localWal.createAndAppend(ByteBuffer.wrap(pagePayload));
+                                localWal.sync();
+                                localWal.createAndAppend(ByteBuffer.wrap("new-tail".getBytes()));
+                                localWal.sync();
+                              } catch (WALException e) {
+                                throw new RuntimeException(e);
+                              }
                               try {
                                 localWal.truncate(Long.MAX_VALUE);
                               } catch (WALException e) {
@@ -681,15 +707,106 @@ class ThreadSafetyIntegrationTest {
     }
   }
 
+  @Test
+  void pendingRetiredCleanupFailureDoesNotFailUnrelatedReadsOrTruncation() throws Exception {
+    // given
+    wal.close();
+    Path localDirectory = tempDir.resolve("retired-cleanup-failure");
+    FileBasedWAL localWal = new FileBasedWAL(localDirectory, 3 * 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 29);
+    for (int i = 0; i < 3; i++) {
+      localWal.createAndAppend(ByteBuffer.wrap(pagePayload));
+    }
+    localWal.createAndAppend(ByteBuffer.wrap("active-seed".getBytes()));
+    localWal.sync();
+    CountDownLatch paused = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    ExecutorService executor = newDaemonExecutor(1);
+    try {
+      Future<Throwable> oldReader =
+          executor.submit(
+              () -> {
+                try {
+                  Flux.from(localWal.readFrom(0L))
+                      .doOnNext(
+                          entry -> {
+                            if (entry.getSequenceNumber() == 0L) {
+                              paused.countDown();
+                              try {
+                                if (!release.await(10, TimeUnit.SECONDS)) {
+                                  throw new AssertionError(
+                                      "Reader was not released within timeout");
+                                }
+                              } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new RuntimeException(e);
+                              }
+                            }
+                          })
+                      .collectList()
+                      .block();
+                  return null;
+                } catch (Throwable failure) {
+                  return Exceptions.unwrap(failure);
+                }
+              });
+
+      assertTrue(paused.await(5, TimeUnit.SECONDS));
+      localWal.createAndAppend(ByteBuffer.wrap(pagePayload));
+      localWal.createAndAppend(ByteBuffer.wrap(pagePayload));
+      localWal.sync();
+      localWal.createAndAppend(ByteBuffer.wrap("retained-tail".getBytes()));
+      localWal.sync();
+      localWal.truncate(Long.MAX_VALUE);
+
+      Path retiredDirectory = localDirectory.resolve(".pintor-read-retired");
+      Path retiredSeed;
+      try (var retiredFiles = Files.list(retiredDirectory)) {
+        retiredSeed =
+            retiredFiles
+                .filter(path -> path.getFileName().toString().endsWith("-0.retired"))
+                .findFirst()
+                .orElseThrow();
+      }
+      Files.delete(retiredSeed);
+      Files.createDirectory(retiredSeed);
+      Path blocker = retiredSeed.resolve("keep-cleanup-pending");
+      Files.write(blocker, new byte[] {1});
+      release.countDown();
+
+      // The subscription that owned the blocked segment reports its cleanup failure.
+      Throwable oldReadFailure = oldReader.get(5, TimeUnit.SECONDS);
+      assertInstanceOf(WALException.class, oldReadFailure);
+      assertTrue(
+          oldReadFailure.getMessage().contains("Failed to reclaim retired WAL read storage"));
+
+      // Unrelated operations retry cleanup without inheriting that failure.
+      List<WALEntry> freshEntries =
+          Flux.from(localWal.readFrom(0L)).collectList().block(Duration.ofSeconds(5));
+      assertEquals(List.of(6L), sequences(freshEntries));
+      assertDoesNotThrow(() -> localWal.truncate(0L));
+
+      Files.delete(blocker);
+      Files.delete(retiredSeed);
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+      if (executor.awaitTermination(5, TimeUnit.SECONDS)) {
+        localWal.close();
+      }
+    }
+  }
+
   private static Future<List<WALEntry>> submitPausedRead(
       ExecutorService executor,
-      FileBasedWAL localWal,
+      Publisher<WALEntry> publisher,
       CountDownLatch pausedReaders,
       CountDownLatch releaseReader,
       CountDownLatch readerFinished) {
     return executor.submit(
         () ->
-            Flux.from(localWal.readFrom(0L))
+            Flux.from(publisher)
                 .doOnNext(
                     entry -> {
                       if (entry.getSequenceNumber() == 0L) {
