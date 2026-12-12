@@ -934,6 +934,10 @@ public class FileBasedWAL implements WriteAheadLog {
   }
 
   private <T extends Comparable<T>> Publisher<WALEntry> readRange(RangeQuery<T> query) {
+    if (query.isValidRange()) {
+      metrics.incrementRangeQueries();
+    }
+
     return Flux.create(
         sink -> {
           WALException setupFailure = null;
@@ -951,7 +955,6 @@ public class FileBasedWAL implements WriteAheadLog {
 
             if (setupFailure == null) {
               logger.debug("Reading entries in range: {} to {}", query.getFrom(), query.getTo());
-              metrics.incrementRangeQueries();
               try {
                 syncOpenFile();
               } catch (IOException e) {
