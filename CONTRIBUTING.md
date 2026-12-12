@@ -53,7 +53,7 @@ Before pushing, update:
 ## Submitting a Pull Request
 
 - Fill out [.github/pull_request_template.md](.github/pull_request_template.md) completely, referencing the `ROADMAP.md` item ID and checking all compatibility and verification items honestly.
-- Confirm both required CI checks (`Java CI with Gradle / build` and `Java CI with Gradle / dependency-submission`) pass.
+- Confirm the required CI check (`Java CI with Gradle / build`) passes (`dependency-submission` runs automatically on pushes to `main` and same-repo PRs, and is skipped on external fork PRs where `GITHUB_TOKEN` is read-only).
 
 ## AI-Assisted Contributions
 
