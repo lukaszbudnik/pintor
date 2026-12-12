@@ -537,6 +537,7 @@ class FileBasedWALTest {
     // given
     Publisher<WALEntry> publisherObtainedBeforeClose = wal.readFrom(0L);
     WALMetrics metrics = wal.getMetrics();
+    assertEquals(1L, metrics.getRangeQueries());
     wal.close();
 
     // when / then: write and lifecycle operations fail with the exact admission error.
@@ -561,7 +562,7 @@ class FileBasedWALTest {
     assertEquals(0L, wal.size());
     assertTrue(wal.isEmpty());
     assertSame(metrics, wal.getMetrics());
-    assertEquals(0L, metrics.getRangeQueries());
+    assertEquals(5L, metrics.getRangeQueries());
   }
 
   @Test
