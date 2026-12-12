@@ -6,11 +6,17 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -240,6 +246,223 @@ class ThreadSafetyIntegrationTest {
     // Verify consecutive sequence numbers
     for (int i = 0; i < allEntries.size(); i++) {
       assertEquals(i, allEntries.get(i).getSequenceNumber());
+    }
+  }
+
+  @Test
+  void mixedReadersWritersSyncAndTruncationMatchIndependentOracle() throws Exception {
+    // given
+    record RotationBoundary(long first, long last, Path path) {}
+    int rounds = 6;
+    long protectedFrom = 6L;
+    long protectedTo = 7L;
+    AtomicBoolean mutationsActive = new AtomicBoolean(false);
+    AtomicInteger rotationsDuringMutations = new AtomicInteger();
+    AtomicInteger readsDuringMutations = new AtomicInteger();
+    ConcurrentLinkedQueue<RotationBoundary> rotations = new ConcurrentLinkedQueue<>();
+    ConcurrentHashMap<Long, byte[]> expectedPayloads = new ConcurrentHashMap<>();
+    ConcurrentHashMap<Long, Instant> expectedTimestamps = new ConcurrentHashMap<>();
+    FileBasedWAL stressWal =
+        new FileBasedWAL(
+            tempDir.resolve("stress-oracle"),
+            3 * 4096,
+            (byte) 4,
+            (first, firstTimestamp, last, lastTimestamp, path) -> {
+              rotations.add(new RotationBoundary(first, last, path));
+              if (mutationsActive.get()) {
+                rotationsDuringMutations.incrementAndGet();
+              }
+            });
+    List<WALEntry> protectedWindow = new ArrayList<>();
+    try {
+      for (int i = 0; i < 8; i++) {
+        byte[] payload = taggedPayload("seed-" + i, 4026);
+        WALEntry entry = stressWal.createAndAppend(ByteBuffer.wrap(payload));
+        expectedPayloads.put(entry.getSequenceNumber(), payload);
+        expectedTimestamps.put(
+            entry.getSequenceNumber(), Instant.ofEpochMilli(entry.getTimestamp().toEpochMilli()));
+        protectedWindow.add(entry);
+        Thread.sleep(2);
+      }
+      stressWal.sync();
+
+      CountDownLatch start = new CountDownLatch(1);
+      CyclicBarrier phaseBarrier = new CyclicBarrier(6);
+      CyclicBarrier diskObservationBarrier = new CyclicBarrier(6);
+      ExecutorService executor = newDaemonExecutor(6);
+      List<Future<?>> workers = new ArrayList<>();
+      Throwable workerFailure = null;
+      Set<Path> removedDuringMutations = ConcurrentHashMap.newKeySet();
+      try {
+        mutationsActive.set(true);
+        workers.add(
+            executor.submit(
+                () -> {
+                  start.await();
+                  for (int round = 0; round < rounds; round++) {
+                    byte[] payload = taggedPayload("single-" + round, 6000);
+                    WALEntry entry = stressWal.createAndAppend(ByteBuffer.wrap(payload));
+                    expectedPayloads.put(entry.getSequenceNumber(), payload);
+                    expectedTimestamps.put(
+                        entry.getSequenceNumber(),
+                        Instant.ofEpochMilli(entry.getTimestamp().toEpochMilli()));
+                    phaseBarrier.await(10, TimeUnit.SECONDS);
+                    diskObservationBarrier.await(10, TimeUnit.SECONDS);
+                  }
+                  return null;
+                }));
+        workers.add(
+            executor.submit(
+                () -> {
+                  start.await();
+                  for (int round = 0; round < rounds; round++) {
+                    List<byte[]> payloads =
+                        List.of(
+                            taggedPayload("batch-a-" + round, 6000),
+                            taggedPayload("batch-b-" + round, 6000));
+                    List<WALEntry> appended =
+                        stressWal.createAndAppendBatch(
+                            payloads.stream().map(ByteBuffer::wrap).toList());
+                    for (int i = 0; i < appended.size(); i++) {
+                      WALEntry entry = appended.get(i);
+                      expectedPayloads.put(entry.getSequenceNumber(), payloads.get(i));
+                      expectedTimestamps.put(
+                          entry.getSequenceNumber(),
+                          Instant.ofEpochMilli(entry.getTimestamp().toEpochMilli()));
+                    }
+                    phaseBarrier.await(10, TimeUnit.SECONDS);
+                    diskObservationBarrier.await(10, TimeUnit.SECONDS);
+                  }
+                  return null;
+                }));
+        workers.add(
+            executor.submit(
+                () -> {
+                  start.await();
+                  for (int round = 0; round < rounds; round++) {
+                    List<WALEntry> entries =
+                        Flux.from(stressWal.readRange(protectedFrom, protectedTo))
+                            .collectList()
+                            .block(Duration.ofSeconds(5));
+                    assertMatchesWindow(entries, protectedWindow.subList(6, 8));
+                    if (mutationsActive.get()) {
+                      readsDuringMutations.incrementAndGet();
+                    }
+                    phaseBarrier.await(10, TimeUnit.SECONDS);
+                    diskObservationBarrier.await(10, TimeUnit.SECONDS);
+                  }
+                  return null;
+                }));
+        workers.add(
+            executor.submit(
+                () -> {
+                  start.await();
+                  Instant from =
+                      Instant.ofEpochMilli(protectedWindow.get(6).getTimestamp().toEpochMilli());
+                  Instant to =
+                      Instant.ofEpochMilli(protectedWindow.get(7).getTimestamp().toEpochMilli());
+                  for (int round = 0; round < rounds; round++) {
+                    List<WALEntry> entries =
+                        Flux.from(stressWal.readRange(from, to))
+                            .collectList()
+                            .block(Duration.ofSeconds(5));
+                    assertMatchesWindow(entries, protectedWindow.subList(6, 8));
+                    if (mutationsActive.get()) {
+                      readsDuringMutations.incrementAndGet();
+                    }
+                    phaseBarrier.await(10, TimeUnit.SECONDS);
+                    diskObservationBarrier.await(10, TimeUnit.SECONDS);
+                  }
+                  return null;
+                }));
+        workers.add(
+            executor.submit(
+                () -> {
+                  start.await();
+                  for (int round = 0; round < rounds; round++) {
+                    stressWal.sync();
+                    phaseBarrier.await(10, TimeUnit.SECONDS);
+                    diskObservationBarrier.await(10, TimeUnit.SECONDS);
+                  }
+                  return null;
+                }));
+        workers.add(
+            executor.submit(
+                () -> {
+                  start.await();
+                  for (int round = 0; round < rounds; round++) {
+                    stressWal.truncate(protectedFrom);
+                    phaseBarrier.await(10, TimeUnit.SECONDS);
+                    for (RotationBoundary boundary : rotations) {
+                      if (!Files.exists(boundary.path())) {
+                        assertTrue(
+                            boundary.last() < protectedFrom,
+                            "Truncation removed a segment containing the protected read window");
+                        removedDuringMutations.add(boundary.path());
+                      }
+                    }
+                    diskObservationBarrier.await(10, TimeUnit.SECONDS);
+                  }
+                  return null;
+                }));
+
+        start.countDown();
+        for (Future<?> worker : workers) {
+          try {
+            worker.get(60, TimeUnit.SECONDS);
+          } catch (Exception failure) {
+            if (workerFailure == null) {
+              workerFailure = failure;
+            } else {
+              workerFailure.addSuppressed(failure);
+            }
+          }
+        }
+        if (workerFailure != null) {
+          throw new AssertionError("A stress worker failed", workerFailure);
+        }
+      } finally {
+        mutationsActive.set(false);
+        executor.shutdownNow();
+        assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+      }
+
+      stressWal.sync();
+      stressWal.truncate(Long.MAX_VALUE);
+      Set<Path> removedPaths = ConcurrentHashMap.newKeySet();
+      List<RotationBoundary> removedRanges = new ArrayList<>();
+      for (RotationBoundary boundary : rotations) {
+        if (!Files.exists(boundary.path())) {
+          removedPaths.add(boundary.path());
+          removedRanges.add(boundary);
+        }
+      }
+      assertTrue(rotationsDuringMutations.get() > 0);
+      assertTrue(readsDuringMutations.get() > 0);
+      assertTrue(removedDuringMutations.size() > 0);
+      assertTrue(removedPaths.size() > 0);
+
+      List<WALEntry> replay =
+          Flux.from(stressWal.readFrom(0L)).collectList().block(Duration.ofSeconds(10));
+      List<Long> expectedSurvivors =
+          expectedPayloads.keySet().stream()
+              .filter(
+                  sequence ->
+                      removedRanges.stream()
+                          .noneMatch(
+                              range -> sequence >= range.first() && sequence <= range.last()))
+              .sorted()
+              .toList();
+      assertEquals(expectedSurvivors, sequences(replay));
+      for (WALEntry entry : replay) {
+        long sequence = entry.getSequenceNumber();
+        assertArrayEquals(expectedPayloads.get(sequence), entry.getDataAsBytes());
+        assertEquals(
+            Instant.ofEpochMilli(expectedTimestamps.get(sequence).toEpochMilli()),
+            entry.getTimestamp());
+      }
+    } finally {
+      stressWal.close();
     }
   }
 
@@ -839,6 +1062,29 @@ class ThreadSafetyIntegrationTest {
   private static long countFiles(Path directory) throws Exception {
     try (var files = Files.list(directory)) {
       return files.count();
+    }
+  }
+
+  private static byte[] taggedPayload(String tag, int length) {
+    byte[] payload = new byte[length];
+    Arrays.fill(payload, (byte) 0x5a);
+    byte[] tagBytes = tag.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    System.arraycopy(tagBytes, 0, payload, 0, Math.min(tagBytes.length, payload.length));
+    if (payload.length > 3) {
+      payload[payload.length - 3] = 0;
+      payload[payload.length - 2] = (byte) 0xff;
+      payload[payload.length - 1] = (byte) 0x80;
+    }
+    return payload;
+  }
+
+  private static void assertMatchesWindow(List<WALEntry> actual, List<WALEntry> expected) {
+    assertEquals(sequences(expected), sequences(actual));
+    for (int i = 0; i < expected.size(); i++) {
+      assertArrayEquals(expected.get(i).getDataAsBytes(), actual.get(i).getDataAsBytes());
+      assertEquals(
+          Instant.ofEpochMilli(expected.get(i).getTimestamp().toEpochMilli()),
+          actual.get(i).getTimestamp());
     }
   }
 

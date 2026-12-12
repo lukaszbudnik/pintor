@@ -3,6 +3,7 @@ package com.github.lukaszbudnik.wal;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -425,6 +426,64 @@ class FileBasedWALTest {
     assertEquals(5L, wal.size());
     assertFalse(wal.isEmpty());
     assertEquals(List.of(3L, 4L), sequences(Flux.from(wal.readFrom(0)).collectList().block()));
+  }
+
+  @Test
+  void cancelledReadReleasesSegmentPinsBeforeTruncate() throws Exception {
+    // given
+    wal.close();
+    wal = new FileBasedWAL(tempDir, 3 * 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 31);
+    for (int i = 0; i < 3; i++) {
+      wal.createAndAppend(ByteBuffer.wrap(pagePayload));
+    }
+    wal.createAndAppend(ByteBuffer.wrap("active-tail".getBytes()));
+    wal.sync();
+    assertTrue(Files.exists(tempDir.resolve("wal-0.log")));
+
+    // when: cancel after an entry from the closed segment, then truncate within a time bound.
+    StepVerifier.create(wal.readFrom(0L))
+        .expectNextCount(1)
+        .thenCancel()
+        .verify(Duration.ofSeconds(5));
+    wal.truncate(Long.MAX_VALUE);
+
+    // then: cancellation released the pin, so truncation deletes the canonical file directly.
+    assertFalse(Files.exists(tempDir.resolve("wal-0.log")));
+    assertFalse(Files.exists(tempDir.resolve(".pintor-read-retired")));
+  }
+
+  @Test
+  void readErrorReleasesSegmentPinsBeforeTruncate() throws Exception {
+    // given
+    wal.close();
+    wal = new FileBasedWAL(tempDir, 3 * 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 37);
+    for (int i = 0; i < 3; i++) {
+      wal.createAndAppend(ByteBuffer.wrap(pagePayload));
+    }
+    wal.createAndAppend(ByteBuffer.wrap("active-tail".getBytes()));
+    wal.sync();
+    Path closedSegment = tempDir.resolve("wal-0.log");
+    byte[] corruptedSegment = Files.readAllBytes(closedSegment);
+    corruptedSegment[WALPageHeader.HEADER_SIZE + FileBasedWAL.ENTRY_HEADER_SIZE] ^= 0x01;
+    Files.write(closedSegment, corruptedSegment);
+
+    // when: read reports the CRC error within a time bound, then truncate retries cleanup.
+    StepVerifier.create(wal.readFrom(0L))
+        .expectErrorSatisfies(
+            error -> {
+              assertInstanceOf(WALException.class, error);
+              assertTrue(error.getCause().getMessage().contains("CRC32"));
+            })
+        .verify(Duration.ofSeconds(5));
+    wal.truncate(Long.MAX_VALUE);
+
+    // then: the failed subscription released its registration and the retired namespace is empty.
+    assertFalse(Files.exists(closedSegment));
+    assertFalse(Files.exists(tempDir.resolve(".pintor-read-retired")));
   }
 
   @Test
