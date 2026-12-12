@@ -380,6 +380,83 @@ class FileBasedWALTest {
   }
 
   @Test
+  void cumulativeSizeSurvivesTruncationAppendAndReopenWithNonemptyActiveFile() throws Exception {
+    // given
+    wal.close();
+    wal = new FileBasedWAL(tempDir, 3 * 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 7);
+    for (int i = 0; i < 3; i++) {
+      wal.createAndAppend(ByteBuffer.wrap(pagePayload));
+    }
+    wal.createAndAppend(ByteBuffer.wrap("active-3".getBytes()));
+    wal.sync();
+
+    // when: a cutoff of zero removes no segment, then a later cutoff removes the first segment
+    wal.truncate(0);
+    List<WALEntry> afterNoOp = Flux.from(wal.readFrom(0)).collectList().block();
+    wal.truncate(Long.MAX_VALUE);
+    List<WALEntry> afterRemoval = Flux.from(wal.readFrom(0)).collectList().block();
+
+    // then
+    assertEquals(List.of(0L, 1L, 2L, 3L), sequences(afterNoOp));
+    assertEquals(List.of(3L), sequences(afterRemoval));
+    assertEquals(4L, wal.size());
+    assertFalse(wal.isEmpty());
+
+    // when: append after truncation and reopen while the active segment is nonempty
+    wal.createAndAppend(ByteBuffer.wrap("active-4".getBytes()));
+    wal.sync();
+    wal.close();
+    wal = new FileBasedWAL(tempDir, 3 * 4096, (byte) 4);
+
+    // then
+    assertEquals(4L, wal.getCurrentSequenceNumber());
+    assertEquals(5L, wal.getNextSequenceNumber());
+    assertEquals(5L, wal.size());
+    assertFalse(wal.isEmpty());
+    assertEquals(List.of(3L, 4L), sequences(Flux.from(wal.readFrom(0)).collectList().block()));
+  }
+
+  @Test
+  void knownLimitation_fullTruncateThenReopenReusesSequenceZero() throws Exception {
+    // given
+    wal.close();
+    Path emptyTailDirectory = tempDir.resolve("empty-tail");
+    wal = new FileBasedWAL(emptyTailDirectory, 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 9);
+    wal.createAndAppend(ByteBuffer.wrap(pagePayload));
+    assertEquals(0L, wal.getCurrentSequenceNumber());
+    assertEquals(1, Flux.from(wal.readFrom(0)).collectList().block().size());
+    wal.truncate(Long.MAX_VALUE);
+
+    // The full-truncate/reopen reset is a known limitation described in README Known Limitations.
+    assertTrue(Flux.from(wal.readFrom(0)).collectList().block().isEmpty());
+    assertEquals(1L, wal.size());
+    assertFalse(wal.isEmpty());
+    assertEquals(0L, wal.getCurrentSequenceNumber());
+    assertEquals(1L, wal.getNextSequenceNumber());
+
+    // when: reopen with only the empty active segment remaining
+    wal.close();
+    wal = new FileBasedWAL(emptyTailDirectory, 4096, (byte) 4);
+
+    // then: v1 has no persisted high-water mark, so this characterization captures sequence reuse.
+    assertTrue(Flux.from(wal.readFrom(0)).collectList().block().isEmpty());
+    assertEquals(0L, wal.size());
+    assertTrue(wal.isEmpty());
+    assertEquals(-1L, wal.getCurrentSequenceNumber());
+    assertEquals(0L, wal.getNextSequenceNumber());
+    assertEquals(
+        0L, wal.createAndAppend(ByteBuffer.wrap("reused-zero".getBytes())).getSequenceNumber());
+  }
+
+  private static List<Long> sequences(List<WALEntry> entries) {
+    return entries.stream().map(WALEntry::getSequenceNumber).toList();
+  }
+
+  @Test
   void testSyncOperations() throws Exception {
     // Test sync with data
     WALEntry entry = wal.createAndAppend(ByteBuffer.wrap("INSERT|txn_1001|data".getBytes()));
