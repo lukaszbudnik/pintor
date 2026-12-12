@@ -319,6 +319,28 @@ class ThreadSafetyIntegrationTest {
       assertEquals(totalEntries, wal.getNextSequenceNumber());
       assertEquals(totalEntries, wal.size());
       assertFalse(wal.isEmpty());
+
+      // Check visibility without a synchronization edge in the polling loop.
+      long sequenceBeforeProbe = wal.getCurrentSequenceNumber();
+      CountDownLatch pollingStarted = new CountDownLatch(1);
+      Future<Boolean> pollingObserver =
+          executor.submit(
+              () -> {
+                pollingStarted.countDown();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (wal.getCurrentSequenceNumber() <= sequenceBeforeProbe) {
+                  if (System.nanoTime() >= deadline) {
+                    return false;
+                  }
+                }
+                return true;
+              });
+      assertTrue(pollingStarted.await(5, TimeUnit.SECONDS));
+      Thread.sleep(500); // Let the polling loop run long enough for JIT compilation.
+      wal.createAndAppend(ByteBuffer.wrap("visible-after-poll-start".getBytes()));
+      assertTrue(
+          pollingObserver.get(5, TimeUnit.SECONDS),
+          "observer never saw a write without synchronization in its polling loop");
     } finally {
       executor.shutdownNow();
       assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
