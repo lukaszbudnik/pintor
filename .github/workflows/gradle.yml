@@ -37,6 +37,9 @@ jobs:
       run: ./gradlew build
 
   dependency-submission:
+    # GitHub Actions downgrades GITHUB_TOKEN to read-only on fork PRs, so dependency-submission
+    # (which requires contents: write) only runs on pushes to main and same-repo PRs.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
 
     runs-on: ubuntu-latest
     permissions:

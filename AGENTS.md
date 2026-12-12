@@ -34,4 +34,4 @@ Run all applicable checks before finishing any code change:
 ## Required CI Checks on `main`
 
 - `build` in `Java CI with Gradle` (`.github/workflows/gradle.yml` — runs `./gradlew build` on Temurin JDK 25)
-- `dependency-submission` in `Java CI with Gradle` (`.github/workflows/gradle.yml`)
+- `dependency-submission` in `Java CI with Gradle` (`.github/workflows/gradle.yml` — runs on `push` to `main` and same-repo PRs; skipped on external fork PRs where `GITHUB_TOKEN` is read-only)
