@@ -32,6 +32,9 @@ public class FileBasedWAL implements WriteAheadLog {
   // File constants
   private static final String WAL_FILE_PREFIX = "wal-";
   private static final String WAL_FILE_SUFFIX = ".log";
+  private static final String RETIRED_READ_DIRECTORY = ".pintor-read-retired";
+  private static final String RETIRED_READ_FILE_PREFIX = "read-";
+  private static final String RETIRED_READ_FILE_SUFFIX = ".retired";
   private static final int DEFAULT_MAX_FILE_SIZE = 64 * 1024 * 1024; // 64MB
   private static final byte DEFAULT_PAGE_SIZE_KB = 8; // 8KB pages
   private static final int READ_BLOCK_TARGET_BYTES = 64 * 1024;
@@ -47,6 +50,8 @@ public class FileBasedWAL implements WriteAheadLog {
   private final int pageDataSize;
   private final ReadWriteLock lock = new ReentrantReadWriteLock();
   private final NavigableMap<Integer, WALSegment> walFiles = new TreeMap<>();
+  private final Set<ReadHolder> activeReadHolders = new HashSet<>();
+  private final Set<WALSegment> retiredSegments = new LinkedHashSet<>();
   private final WALMetrics metrics = new WALMetrics();
   private final FileRotationCallback rotationCallback;
 
@@ -71,11 +76,20 @@ public class FileBasedWAL implements WriteAheadLog {
   private static final class WALSegment {
     final int index;
     Path path;
+    int readerPins;
+    boolean retired;
 
     WALSegment(int index, Path path) {
       this.index = index;
       this.path = path;
     }
+  }
+
+  private static final class ReadHolder {
+    final Set<WALSegment> segments = new LinkedHashSet<>();
+    boolean registered;
+    boolean cancelled;
+    boolean released;
   }
 
   private record SegmentSnapshot(WALSegment segment, Path path, long length) {}
@@ -959,59 +973,79 @@ public class FileBasedWAL implements WriteAheadLog {
       metrics.incrementRangeQueries();
     }
 
+    ReadHolder holder = new ReadHolder();
     return Flux.create(
         sink -> {
-          WALException setupFailure = null;
-          List<SegmentSnapshot> overlappingFiles = List.of();
-          lock.writeLock().lock();
           try {
+            sink.onCancel(() -> cancelReadHolder(holder));
+            sink.onDispose(() -> releaseReadHolderOnDispose(holder));
+            if (sink.isCancelled()) {
+              cancelReadHolder(holder);
+              return;
+            }
+
+            WALException setupFailure = null;
+            List<SegmentSnapshot> overlappingFiles = List.of();
+            lock.writeLock().lock();
             try {
-              ensureActiveFileOpen();
-            } catch (WALException e) {
-              setupFailure = e;
-            }
-
-            if (setupFailure == null && !query.isValidRange()) {
-              setupFailure = new WALException("Invalid range: from > to");
-            }
-
-            if (setupFailure == null) {
-              logger.debug("Reading entries in range: {} to {}", query.getFrom(), query.getTo());
-              try {
-                syncOpenFile();
-              } catch (IOException e) {
-                setupFailure = new WALException("Failed to flush page before read", e);
-              } catch (WALException e) {
-                setupFailure = e;
-              }
-
-              if (setupFailure == null) {
+              if (sink.isCancelled() || holder.cancelled) {
+                holder.cancelled = true;
+              } else {
                 try {
-                  overlappingFiles = findOverlappingFiles(query, snapshotLiveSegments());
-                } catch (IOException e) {
-                  setupFailure = new WALException("Failed to capture WAL read snapshot", e);
+                  ensureActiveFileOpen();
                 } catch (WALException e) {
                   setupFailure = e;
                 }
+
+                if (setupFailure == null && !query.isValidRange()) {
+                  setupFailure = new WALException("Invalid range: from > to");
+                }
+
+                if (setupFailure == null) {
+                  logger.debug(
+                      "Reading entries in range: {} to {}", query.getFrom(), query.getTo());
+                  try {
+                    syncOpenFile();
+                  } catch (IOException e) {
+                    setupFailure = new WALException("Failed to flush page before read", e);
+                  } catch (WALException e) {
+                    setupFailure = e;
+                  }
+
+                  if (setupFailure == null) {
+                    try {
+                      overlappingFiles = findOverlappingFiles(query, snapshotLiveSegments());
+                    } catch (IOException e) {
+                      setupFailure = new WALException("Failed to capture WAL read snapshot", e);
+                    } catch (WALException e) {
+                      setupFailure = e;
+                    }
+                  }
+
+                  if (setupFailure == null) {
+                    acquireReadHolderLocked(holder, overlappingFiles, sink);
+                  }
+                }
               }
+            } finally {
+              lock.writeLock().unlock();
             }
-          } finally {
-            lock.writeLock().unlock();
-          }
 
-          if (setupFailure != null) {
-            sink.error(setupFailure);
-            return;
-          }
+            if (sink.isCancelled() || holder.cancelled) {
+              return;
+            }
+            if (setupFailure != null) {
+              sink.error(setupFailure);
+              return;
+            }
 
-          try {
             logger.debug("Found {} overlapping files to process", overlappingFiles.size());
 
             for (SegmentSnapshot walFile : overlappingFiles) {
               if (sink.isCancelled()) break;
 
               try {
-                emitEntriesFromFile(sink, walFile, query);
+                emitEntriesFromFile(sink, holder, walFile, query);
               } catch (IOException e) {
                 logger.error(
                     "Failed to read from file {}: {}", walFile.path.getFileName(), e.getMessage());
@@ -1020,10 +1054,18 @@ public class FileBasedWAL implements WriteAheadLog {
               }
             }
 
-            sink.complete();
-            logger.debug("Read operation completed");
+            IOException cleanupFailure = releaseReadHolder(holder);
+            if (cleanupFailure != null) {
+              sink.error(
+                  new WALException("Failed to reclaim retired WAL read storage", cleanupFailure));
+            } else if (!sink.isCancelled()) {
+              sink.complete();
+              logger.debug("Read operation completed");
+            }
           } catch (Exception e) {
             sink.error(e);
+          } finally {
+            releaseReadHolderOnDispose(holder);
           }
         },
         FluxSink.OverflowStrategy.BUFFER);
@@ -1037,6 +1079,165 @@ public class FileBasedWAL implements WriteAheadLog {
       snapshots.add(new SegmentSnapshot(segment, segment.path, length));
     }
     return snapshots;
+  }
+
+  private boolean acquireReadHolderLocked(
+      ReadHolder holder, List<SegmentSnapshot> snapshots, FluxSink<WALEntry> sink) {
+    if (holder.cancelled || holder.released || sink.isCancelled()) {
+      holder.cancelled = true;
+      return false;
+    }
+
+    for (SegmentSnapshot snapshot : snapshots) {
+      if (sink.isCancelled()) {
+        holder.cancelled = true;
+        break;
+      }
+      WALSegment segment = snapshot.segment;
+      segment.readerPins++;
+      holder.segments.add(segment);
+    }
+
+    if (holder.cancelled || sink.isCancelled()) {
+      holder.cancelled = true;
+      releaseReadHolderLocked(holder);
+      return false;
+    }
+
+    holder.registered = !holder.segments.isEmpty();
+    if (holder.registered) {
+      activeReadHolders.add(holder);
+    }
+    return true;
+  }
+
+  private void cancelReadHolder(ReadHolder holder) {
+    IOException cleanupFailure;
+    lock.writeLock().lock();
+    try {
+      holder.cancelled = true;
+      cleanupFailure = releaseReadHolderLocked(holder);
+      cleanupFailure = combineFailures(cleanupFailure, retryRetiredCleanupLocked());
+    } finally {
+      lock.writeLock().unlock();
+    }
+    if (cleanupFailure != null) {
+      logger.warn("Failed to reclaim retired WAL read storage after cancellation", cleanupFailure);
+    }
+  }
+
+  private void releaseReadHolderOnDispose(ReadHolder holder) {
+    IOException cleanupFailure;
+    lock.writeLock().lock();
+    try {
+      cleanupFailure = releaseReadHolderLocked(holder);
+      cleanupFailure = combineFailures(cleanupFailure, retryRetiredCleanupLocked());
+    } finally {
+      lock.writeLock().unlock();
+    }
+    if (cleanupFailure != null) {
+      logger.warn("Failed to reclaim retired WAL read storage after disposal", cleanupFailure);
+    }
+  }
+
+  private IOException releaseReadHolder(ReadHolder holder) {
+    lock.writeLock().lock();
+    try {
+      IOException cleanupFailure = releaseReadHolderLocked(holder);
+      return combineFailures(cleanupFailure, retryRetiredCleanupLocked());
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  private IOException releaseReadHolderLocked(ReadHolder holder) {
+    if (holder.released) {
+      return null;
+    }
+
+    holder.released = true;
+    holder.registered = false;
+    activeReadHolders.remove(holder);
+    IOException cleanupFailure = null;
+    for (WALSegment segment : holder.segments) {
+      if (segment.readerPins <= 0) {
+        cleanupFailure =
+            combineFailures(
+                cleanupFailure,
+                new IOException("WAL segment reader pin underflow: " + segment.path));
+        continue;
+      }
+      segment.readerPins--;
+      if (segment.retired && segment.readerPins == 0) {
+        try {
+          reclaimRetiredSegmentLocked(segment);
+        } catch (IOException e) {
+          cleanupFailure = combineFailures(cleanupFailure, e);
+        }
+      }
+    }
+    holder.segments.clear();
+    return cleanupFailure;
+  }
+
+  private IOException retryRetiredCleanupLocked() {
+    IOException cleanupFailure = null;
+    for (WALSegment segment : new ArrayList<>(retiredSegments)) {
+      if (segment.readerPins == 0) {
+        try {
+          reclaimRetiredSegmentLocked(segment);
+        } catch (IOException e) {
+          cleanupFailure = combineFailures(cleanupFailure, e);
+        }
+      }
+    }
+
+    try {
+      deleteRetiredDirectoryIfEmpty();
+    } catch (IOException e) {
+      cleanupFailure = combineFailures(cleanupFailure, e);
+    }
+    return cleanupFailure;
+  }
+
+  private void reclaimRetiredSegmentLocked(WALSegment segment) throws IOException {
+    try {
+      Files.deleteIfExists(segment.path);
+    } catch (IOException e) {
+      throw new IOException("Failed to remove retired WAL segment " + segment.path, e);
+    }
+    retiredSegments.remove(segment);
+    segment.retired = false;
+  }
+
+  private void deleteRetiredDirectoryIfEmpty() throws IOException {
+    Path directory = walDirectory.resolve(RETIRED_READ_DIRECTORY);
+    try {
+      Files.deleteIfExists(directory);
+    } catch (DirectoryNotEmptyException ignored) {
+      // Other retired segments still have active readers.
+    } catch (IOException e) {
+      throw new IOException("Failed to remove retired WAL directory " + directory, e);
+    }
+  }
+
+  private static IOException combineFailures(IOException primary, IOException next) {
+    if (primary == null) {
+      return next;
+    }
+    if (next != null && primary != next) {
+      primary.addSuppressed(next);
+    }
+    return primary;
+  }
+
+  private IOException invalidateReadHoldersLocked() {
+    IOException cleanupFailure = null;
+    for (ReadHolder holder : new ArrayList<>(activeReadHolders)) {
+      holder.cancelled = true;
+      cleanupFailure = combineFailures(cleanupFailure, releaseReadHolderLocked(holder));
+    }
+    return combineFailures(cleanupFailure, retryRetiredCleanupLocked());
   }
 
   private <T extends Comparable<T>> List<SegmentSnapshot> findOverlappingFiles(
@@ -1267,7 +1468,7 @@ public class FileBasedWAL implements WriteAheadLog {
    * </ol>
    */
   private <T extends Comparable<T>> void emitEntriesFromFile(
-      FluxSink<WALEntry> sink, SegmentSnapshot snapshot, RangeQuery<T> query)
+      FluxSink<WALEntry> sink, ReadHolder holder, SegmentSnapshot snapshot, RangeQuery<T> query)
       throws IOException, WALException {
     Path walFile = snapshot.path;
     logger.debug(
@@ -1282,7 +1483,8 @@ public class FileBasedWAL implements WriteAheadLog {
 
     for (long blockStart = 0; blockStart < snapshot.length; blockStart += blockSize) {
       if (sink.isCancelled()) break;
-      List<PageRecord> pages = readPageBlock(snapshot, blockStart, pagesPerBlock, query, sink);
+      List<PageRecord> pages =
+          readPageBlock(snapshot, holder, blockStart, pagesPerBlock, query, sink);
       if (pages.isEmpty()) break;
 
       for (PageRecord page : pages) {
@@ -1308,7 +1510,7 @@ public class FileBasedWAL implements WriteAheadLog {
             if (spanning.isCapturing()) {
               byte[] pageData = page.pageData;
               if (pageData == null) {
-                pageData = readPagePayload(snapshot, page, sink);
+                pageData = readPagePayload(snapshot, holder, page, sink);
                 if (pageData == null) break;
               }
               spanning.appendMiddleBytes(pageData, dataSize);
@@ -1348,7 +1550,7 @@ public class FileBasedWAL implements WriteAheadLog {
 
           byte[] pageData = page.pageData;
           if (pageData == null) {
-            pageData = readPagePayload(snapshot, page, sink);
+            pageData = readPagePayload(snapshot, holder, page, sink);
             if (pageData == null) break;
           }
           int pos = 0;
@@ -1396,6 +1598,7 @@ public class FileBasedWAL implements WriteAheadLog {
 
   private <T extends Comparable<T>> List<PageRecord> readPageBlock(
       SegmentSnapshot snapshot,
+      ReadHolder holder,
       long blockStart,
       int maxPages,
       RangeQuery<T> query,
@@ -1409,11 +1612,22 @@ public class FileBasedWAL implements WriteAheadLog {
       if (closed) {
         throw new WALException("WAL is closed");
       }
+      if (holder.cancelled
+          || holder.released
+          || !holder.registered
+          || !activeReadHolders.contains(holder)) {
+        return List.of();
+      }
 
       WALSegment liveSegment = walFiles.get(snapshot.segment.index);
-      if (liveSegment != snapshot.segment) {
+      if (liveSegment != snapshot.segment
+          && (!snapshot.segment.retired || snapshot.segment.readerPins == 0)) {
         throw new WALException("WAL segment is no longer available: " + snapshot.path);
       }
+      if (!holder.segments.contains(snapshot.segment)) {
+        throw new WALException("WAL read registration no longer owns segment: " + snapshot.path);
+      }
+      liveSegment = snapshot.segment;
       Path livePath = liveSegment.path;
       List<PageRecord> pages = new ArrayList<>(maxPages);
       try (RandomAccessFile file = new RandomAccessFile(livePath.toFile(), "r")) {
@@ -1451,7 +1665,8 @@ public class FileBasedWAL implements WriteAheadLog {
     }
   }
 
-  private byte[] readPagePayload(SegmentSnapshot snapshot, PageRecord page, FluxSink<WALEntry> sink)
+  private byte[] readPagePayload(
+      SegmentSnapshot snapshot, ReadHolder holder, PageRecord page, FluxSink<WALEntry> sink)
       throws IOException, WALException {
     lock.readLock().lock();
     try {
@@ -1461,10 +1676,21 @@ public class FileBasedWAL implements WriteAheadLog {
       if (closed) {
         throw new WALException("WAL is closed");
       }
+      if (holder.cancelled
+          || holder.released
+          || !holder.registered
+          || !activeReadHolders.contains(holder)) {
+        return null;
+      }
       WALSegment liveSegment = walFiles.get(snapshot.segment.index);
-      if (liveSegment != snapshot.segment) {
+      if (liveSegment != snapshot.segment
+          && (!snapshot.segment.retired || snapshot.segment.readerPins == 0)) {
         throw new WALException("WAL segment is no longer available: " + snapshot.path);
       }
+      if (!holder.segments.contains(snapshot.segment)) {
+        throw new WALException("WAL read registration no longer owns segment: " + snapshot.path);
+      }
+      liveSegment = snapshot.segment;
 
       try (RandomAccessFile file = new RandomAccessFile(liveSegment.path.toFile(), "r")) {
         file.seek(page.offset + WALPageHeader.HEADER_SIZE);
@@ -1626,9 +1852,13 @@ public class FileBasedWAL implements WriteAheadLog {
       // Flush any buffered/pending spanning pages before evaluating file max sequences so
       // buffered spanning entries are visible on disk and their active segment is never unlinked.
       flushCurrentPage();
+      IOException pendingCleanupFailure = retryRetiredCleanupLocked();
+      if (pendingCleanupFailure != null) {
+        throw pendingCleanupFailure;
+      }
 
       // Find files that can be completely removed
-      List<Integer> filesToRemove = new ArrayList<>();
+      List<WALSegment> filesToRemove = new ArrayList<>();
 
       for (Map.Entry<Integer, WALSegment> fileEntry : walFiles.entrySet()) {
         if (fileEntry.getKey() == currentFileIndex) {
@@ -1639,22 +1869,73 @@ public class FileBasedWAL implements WriteAheadLog {
           long maxSeqInFile = findMaxSequenceInFile(filePath);
           // maxSeqInFile != -1 covers newly created files not yet flushed to disk
           if (maxSeqInFile != -1 && maxSeqInFile < upToSequenceNumber) {
-            filesToRemove.add(fileEntry.getKey());
+            filesToRemove.add(fileEntry.getValue());
           }
         }
       }
 
       // Remove old files
-      for (Integer fileIndex : filesToRemove) {
-        Path filePath = walFiles.get(fileIndex).path;
-        Files.deleteIfExists(filePath);
-        walFiles.remove(fileIndex);
+      for (WALSegment segment : filesToRemove) {
+        if (segment.readerPins > 0) {
+          retirePinnedSegmentLocked(segment);
+        } else {
+          Files.deleteIfExists(segment.path);
+          walFiles.remove(segment.index, segment);
+        }
       }
 
     } catch (IOException e) {
       throw new WALException("Failed to truncate WAL", e);
     } finally {
       lock.writeLock().unlock();
+    }
+  }
+
+  private void retirePinnedSegmentLocked(WALSegment segment) throws IOException {
+    Path originalPath = segment.path;
+    Path retiredDirectory = walDirectory.resolve(RETIRED_READ_DIRECTORY);
+    try {
+      Files.createDirectories(retiredDirectory);
+    } catch (IOException e) {
+      throw new IOException("Failed to create retired WAL directory " + retiredDirectory, e);
+    }
+
+    Path retiredPath;
+    do {
+      String name =
+          RETIRED_READ_FILE_PREFIX
+              + UUID.randomUUID()
+              + "-"
+              + segment.index
+              + RETIRED_READ_FILE_SUFFIX;
+      retiredPath = retiredDirectory.resolve(name);
+    } while (Files.exists(retiredPath));
+
+    try {
+      Files.move(originalPath, retiredPath, StandardCopyOption.ATOMIC_MOVE);
+    } catch (AtomicMoveNotSupportedException e) {
+      copyAndRetireSegment(originalPath, retiredPath);
+    } catch (IOException e) {
+      throw new IOException("Failed to retire pinned WAL segment " + originalPath, e);
+    }
+
+    segment.path = retiredPath;
+    segment.retired = true;
+    retiredSegments.add(segment);
+    walFiles.remove(segment.index, segment);
+  }
+
+  private void copyAndRetireSegment(Path originalPath, Path retiredPath) throws IOException {
+    try {
+      Files.copy(originalPath, retiredPath);
+      Files.delete(originalPath);
+    } catch (IOException e) {
+      try {
+        Files.deleteIfExists(retiredPath);
+      } catch (IOException cleanupFailure) {
+        e.addSuppressed(cleanupFailure);
+      }
+      throw new IOException("Failed to copy and retire WAL segment " + originalPath, e);
     }
   }
 
@@ -1723,35 +2004,45 @@ public class FileBasedWAL implements WriteAheadLog {
         return;
       }
       closed = true;
-      if (currentFile == null) {
-        throw new WALException("WAL active file is not open");
+      Throwable primaryFailure = null;
+      IOException readerCleanupFailure = invalidateReadHoldersLocked();
+      if (readerCleanupFailure != null) {
+        primaryFailure =
+            new WALException("Failed to release WAL readers during close", readerCleanupFailure);
       }
 
-      Throwable primaryFailure = null;
-      try {
-        // Always flush current page before closing
-        syncOpenFile();
-      } catch (IOException e) {
-        primaryFailure = new WALException("Failed to sync WAL during close", e);
-        throw (WALException) primaryFailure;
-      } catch (WALException | RuntimeException | Error e) {
-        primaryFailure = e;
-        throw e;
-      } finally {
-        if (currentFile != null) {
-          try {
-            currentFile.close();
-          } catch (IOException closeEx) {
-            if (primaryFailure != null) {
-              primaryFailure.addSuppressed(closeEx);
-            } else {
-              throw new WALException("Failed to close WAL file", closeEx);
-            }
-          } finally {
-            currentFile = null;
-            currentFileLength = 0;
-          }
+      if (currentFile == null) {
+        primaryFailure =
+            combineCloseFailures(primaryFailure, new WALException("WAL active file is not open"));
+      } else {
+        try {
+          // Always flush current page before closing
+          syncOpenFile();
+        } catch (IOException e) {
+          primaryFailure =
+              combineCloseFailures(
+                  primaryFailure, new WALException("Failed to sync WAL during close", e));
+        } catch (WALException | RuntimeException | Error e) {
+          primaryFailure = combineCloseFailures(primaryFailure, e);
         }
+
+        try {
+          currentFile.close();
+        } catch (IOException closeEx) {
+          primaryFailure =
+              combineCloseFailures(
+                  primaryFailure, new WALException("Failed to close WAL file", closeEx));
+        } finally {
+          currentFile = null;
+          currentFileLength = 0;
+        }
+      }
+
+      if (primaryFailure instanceof Exception exception) {
+        throw exception;
+      }
+      if (primaryFailure instanceof Error error) {
+        throw error;
       }
 
       logger.debug("Current WAL file closed and synced");
@@ -1759,5 +2050,15 @@ public class FileBasedWAL implements WriteAheadLog {
     } finally {
       lock.writeLock().unlock();
     }
+  }
+
+  private static Throwable combineCloseFailures(Throwable primary, Throwable next) {
+    if (primary == null) {
+      return next;
+    }
+    if (next != primary) {
+      primary.addSuppressed(next);
+    }
+    return primary;
   }
 }
