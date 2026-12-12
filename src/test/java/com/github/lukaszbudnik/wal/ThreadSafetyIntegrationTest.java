@@ -353,43 +353,64 @@ class ThreadSafetyIntegrationTest {
   void readUsesSubscriptionSnapshotWhenCallbackAppendsToLaterActiveSegment() throws Exception {
     // given
     wal.close();
-    wal = new FileBasedWAL(tempDir.resolve("read-snapshot"), 2 * 4096, (byte) 4);
+    FileBasedWAL snapshotWal =
+        new FileBasedWAL(tempDir.resolve("read-snapshot"), 2 * 4096, (byte) 4);
     byte[] pagePayload = new byte[4026];
     Arrays.fill(pagePayload, (byte) 11);
     for (int i = 0; i < 3; i++) {
-      wal.createAndAppend(ByteBuffer.wrap(pagePayload));
+      snapshotWal.createAndAppend(ByteBuffer.wrap(pagePayload));
     }
-    wal.sync();
+    snapshotWal.sync();
 
     // when: append and sync in the first onNext while the subscription reads its old view.
     boolean[] appendedToLaterSegment = {false};
-    List<WALEntry> firstRead =
-        Flux.from(wal.readFrom(0L))
-            .doOnNext(
-                entry -> {
-                  if (entry.getSequenceNumber() == 0L) {
-                    try {
-                      wal.createAndAppend(ByteBuffer.wrap("later-tail".getBytes()));
-                      wal.sync();
-                      appendedToLaterSegment[0] = true;
-                    } catch (WALException e) {
-                      throw new RuntimeException(e);
-                    }
-                  }
-                })
-            .collectList()
-            .block(Duration.ofSeconds(5));
+    ExecutorService readerExecutor =
+        Executors.newSingleThreadExecutor(
+            task -> {
+              Thread thread = new Thread(task, "wal-read-snapshot-test");
+              thread.setDaemon(true);
+              return thread;
+            });
+    Future<List<WALEntry>> firstReadFuture = null;
+    try {
+      firstReadFuture =
+          readerExecutor.submit(
+              () ->
+                  Flux.from(snapshotWal.readFrom(0L))
+                      .doOnNext(
+                          entry -> {
+                            if (entry.getSequenceNumber() == 0L) {
+                              try {
+                                snapshotWal.createAndAppend(
+                                    ByteBuffer.wrap("later-tail".getBytes()));
+                                snapshotWal.sync();
+                                appendedToLaterSegment[0] = true;
+                              } catch (WALException e) {
+                                throw new RuntimeException(e);
+                              }
+                            }
+                          })
+                      .collectList()
+                      .block());
+      List<WALEntry> firstRead = firstReadFuture.get(5, TimeUnit.SECONDS);
 
-    // then: only a new subscription sees the tail appended after the first snapshot.
-    assertTrue(appendedToLaterSegment[0]);
-    assertEquals(List.of(0L, 1L, 2L), sequences(firstRead));
-    assertArrayEquals(pagePayload, firstRead.get(0).getDataAsBytes());
-    assertArrayEquals(pagePayload, firstRead.get(2).getDataAsBytes());
+      // then: only a new subscription sees the tail appended after the first snapshot.
+      assertTrue(appendedToLaterSegment[0]);
+      assertEquals(List.of(0L, 1L, 2L), sequences(firstRead));
+      assertArrayEquals(pagePayload, firstRead.get(0).getDataAsBytes());
+      assertArrayEquals(pagePayload, firstRead.get(2).getDataAsBytes());
 
-    List<WALEntry> secondRead =
-        Flux.from(wal.readFrom(0L)).collectList().block(Duration.ofSeconds(5));
-    assertEquals(List.of(0L, 1L, 2L, 3L), sequences(secondRead));
-    assertEquals("later-tail", new String(secondRead.get(3).getDataAsBytes()));
+      List<WALEntry> secondRead =
+          Flux.from(snapshotWal.readFrom(0L)).collectList().block(Duration.ofSeconds(5));
+      assertEquals(List.of(0L, 1L, 2L, 3L), sequences(secondRead));
+      assertEquals("later-tail", new String(secondRead.get(3).getDataAsBytes()));
+    } finally {
+      readerExecutor.shutdownNow();
+      if (firstReadFuture == null || firstReadFuture.isDone()) {
+        snapshotWal.close();
+        assertTrue(readerExecutor.awaitTermination(5, TimeUnit.SECONDS));
+      }
+    }
   }
 
   private static List<Long> sequences(List<WALEntry> entries) {
