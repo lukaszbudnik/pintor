@@ -105,9 +105,13 @@ tasks.check {
 }
 
 // Performance test task - runs separately from unit tests
+val testSourceSet = sourceSets.named("test")
 tasks.register<Test>("performanceTest") {
     description = "Runs performance tests"
     group = "verification"
+
+    testClassesDirs = testSourceSet.get().output.classesDirs
+    classpath = testSourceSet.get().runtimeClasspath
     
     useJUnitPlatform {
         includeTags("performance")

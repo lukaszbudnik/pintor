@@ -187,6 +187,30 @@ try (WriteAheadLog wal = new FileBasedWAL(Paths.get("/path/to/wal"))) {
 }
 ```
 
+### Read lifecycle and close
+
+Each subscription captures the retained segments and committed lengths after its pre-read sync.
+Appends after that snapshot appear in a later subscription. Complete or cancel a read while the WAL
+is open. If `close()` happens while a read needs another disk block, the read emits any entries
+already copied into its current block and then signals `WALException("WAL is closed")`. This makes
+close-time reads deterministic; callers that previously let subscriptions outlive the WAL should
+finish or cancel them inside its lifetime:
+
+```java
+import com.github.lukaszbudnik.wal.FileBasedWAL;
+import com.github.lukaszbudnik.wal.WALEntry;
+import com.github.lukaszbudnik.wal.WriteAheadLog;
+import java.nio.file.Path;
+import java.util.List;
+import reactor.core.publisher.Flux;
+
+Path walDirectory = Path.of("/path/to/wal");
+try (WriteAheadLog wal = new FileBasedWAL(walDirectory)) {
+  List<WALEntry> recovered = Flux.from(wal.readFrom(100L)).collectList().block();
+  // Process the recovered entries before leaving this scope and closing the WAL.
+}
+```
+
 ### Recovery on reopen
 
 Opening a `FileBasedWAL` on an existing directory reads the last 45-byte page header of the newest segment in O(1) to restore the sequence counter:
@@ -251,7 +275,11 @@ try (WriteAheadLog walWithHook = new FileBasedWAL(walDir, 64 * 1024 * 1024, (byt
 
 ### Truncation
 
-`truncate(long upToSequenceNumber)` removes complete WAL segment files whose highest sequence number is strictly less than `upToSequenceNumber`. Individual entries inside a file are never rewritten in place.
+`truncate(long upToSequenceNumber)` removes complete closed WAL segments whose highest sequence
+number is strictly less than `upToSequenceNumber`. Individual entries inside a file are never
+rewritten in place. A segment selected by an in-flight reader is moved to private retired storage
+until that reader completes or cancels; new subscriptions omit it. Truncation does not lower the
+instance's cumulative sequence count.
 
 ```java
 wal.truncate(500L);
@@ -272,17 +300,17 @@ Pintor has two runtime dependencies:
 | `WALEntry createAndAppend(ByteBuffer data)` | Assigns the next sequence number and appends a single entry to the page buffer. |
 | `List<WALEntry> createAndAppendBatch(List<ByteBuffer> dataList)` | Assigns consecutive sequence numbers and appends a batch of entries under one write lock. |
 | `void sync()` | Flushes any buffered/pending pages (if non-empty) and ensures `FileDescriptor.sync()` has run; throws `WALException` if closed or if the active segment is unavailable. |
-| `Publisher<WALEntry> readFrom(long fromSequenceNumber)` | Reads entries with sequence `>= fromSequenceNumber`. |
-| `Publisher<WALEntry> readRange(long fromSequenceNumber, long toSequenceNumber)` | Reads entries in `[fromSequenceNumber, toSequenceNumber]`. |
-| `Publisher<WALEntry> readFrom(Instant fromTimestamp)` | Reads entries with timestamp `>= fromTimestamp`. |
-| `Publisher<WALEntry> readRange(Instant fromTimestamp, Instant toTimestamp)` | Reads entries in `[fromTimestamp, toTimestamp]`. |
-| `void truncate(long upToSequenceNumber)` | Flushes buffered pages and deletes closed WAL files whose max sequence is `< upToSequenceNumber` (never unlinks the active segment). |
+| `Publisher<WALEntry> readFrom(long fromSequenceNumber)` | Reads entries with sequence `>= fromSequenceNumber` from the snapshot captured independently by each subscription. |
+| `Publisher<WALEntry> readRange(long fromSequenceNumber, long toSequenceNumber)` | Reads entries in `[fromSequenceNumber, toSequenceNumber]` from the subscription snapshot. |
+| `Publisher<WALEntry> readFrom(Instant fromTimestamp)` | Reads entries with timestamp `>= fromTimestamp` from the subscription snapshot. |
+| `Publisher<WALEntry> readRange(Instant fromTimestamp, Instant toTimestamp)` | Reads entries in `[fromTimestamp, toTimestamp]` from the subscription snapshot. |
+| `void truncate(long upToSequenceNumber)` | Flushes buffered pages and removes closed segments whose max sequence is `< upToSequenceNumber`; pinned segments remain available to existing readers. Sequence count is unchanged. |
 | `long getCurrentSequenceNumber()` | Last assigned sequence number, or `-1` if empty. |
 | `long getNextSequenceNumber()` | Next sequence number to be assigned (`current + 1`, starts at `0`). |
-| `long size()` | Returns `currentSequenceNumber + 1` (cumulative count; does not currently decrease after `truncate()`). |
-| `boolean isEmpty()` | Returns `currentSequenceNumber == -1`. |
+| `long size()` | Returns `currentSequenceNumber + 1`, the cumulative number of assigned sequence numbers; it does not decrease after `truncate()`. |
+| `boolean isEmpty()` | Returns whether `currentSequenceNumber == -1`; this does not mean no entries remain replayable after truncation. |
 | `WALMetrics getMetrics()` | Returns cumulative atomic operational counters. |
-| `void close()` | Flushes and syncs buffered data, closes the active WAL file, and marks the WAL closed (idempotent once closed). |
+| `void close()` | Flushes and syncs buffered data, closes the active WAL file, and invalidates active read registrations; idempotent once closed. |
 
 ### `WALMetrics`
 
@@ -312,10 +340,12 @@ long pagesScanned   = metrics.getPagesScanned();
 Pintor is honest about what works today and what still needs fixing. Every item below is tracked with concrete acceptance criteria in [ROADMAP.md](ROADMAP.md):
 
 - **Durability semantics**: `createAndAppend()` and `createAndAppendBatch()` write into an in-memory page buffer (with pending spanning prefixes capped at `1MB`); data is flushed and `fsync`'d when a page fills, when the pending spanning cap or `maxFileSize` is reached, on `sync()`, before a read, on `truncate()`, or on `close()`. Transient flush `IOException`s roll back partial disk writes without discarding previously accepted buffered entries. Configurable sync policies (e.g. `fsync` per write) are tracked in [ROADMAP.md §3.1](ROADMAP.md#31-configurable-sync-policies--builder--config-api-).
-- **Read concurrency & post-`close()` accessors**: write-locked operations (`createAndAppend`, `createAndAppendBatch`, `sync`, `truncate`, `close`, and reads via pre-read `sync()`) reject calls after `close()` with `WALException`, but `readRange()` does not currently acquire `lock.readLock()` while inspecting `walFiles`, and read-only accessors (`getCurrentSequenceNumber`, `getNextSequenceNumber`, `size`, `isEmpty`) read non-`volatile` state without locking ([ROADMAP.md §1.2](ROADMAP.md#12-fix-read-concurrency-visibility-size-and-post-close-safety-)).
+- **Read consistency and close**: each subscription captures a fixed set of retained segments and lengths; concurrent appends appear in a later subscription, and truncation retains pinned files until existing readers release them. Operations after close fail with `WALException("WAL is closed")`; an in-flight reader that needs another disk block after close signals the same error. Finish or cancel subscriptions before closing the WAL.
+- **Cumulative size after truncation**: `size()` is `getCurrentSequenceNumber() + 1`, and `isEmpty()` is true only when the current sequence is `-1`. Truncation removes replayable closed segments but does not reduce this instance-scoped sequence count. A fully trimmed log can therefore replay no records while reporting a positive size.
+- **Empty-active-file recovery defect**: if a full truncate leaves only an empty active segment and the WAL is reopened, v1 has no retained high-water mark to recover. The sequence resets to `-1`, so the next append reuses sequence `0`. A checkpoint consumer resuming at `N + 1` may skip that new record. The behavior is characterized by [`knownLimitation_fullTruncateThenReopenReusesSequenceZero`](src/test/java/com/github/lukaszbudnik/wal/FileBasedWALTest.java); it remains a known bug.
 - **Range query complexity**: file selection uses binary search (`O(log(files))`), while pages inside each overlapping file are currently scanned linearly (`O(pages)`). True page-level binary search is tracked in [ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-).
 - **Backpressure**: read methods return `Publisher<WALEntry>`, but currently push entries eagerly via `Flux.create(..., BUFFER)` rather than honoring downstream demand ([ROADMAP.md §2.2](ROADMAP.md#22-honor-reactive-streams-backpressure-in-readrange--readfrom-)).
-- **Crash recovery & `truncate()`**: recovery expects a page-aligned newest file (no torn-tail truncation yet) and resets sequence to `-1` if the newest file is empty; `truncate()` flushes buffered pages and protects the active open segment, but still scans closed files byte-by-byte instead of reading page headers in `O(1)` ([ROADMAP.md §1.3–1.4](ROADMAP.md#13-fix-truncate-to-use-o1-page-headers-and-protect-the-active-wal-file-)).
+- **Crash recovery & `truncate()`**: recovery expects a page-aligned newest file (no torn-tail truncation yet); an empty newest active file still resets sequence to `-1` as described above. Startup removes only strictly named regular files from `.pintor-read-retired/`. `truncate()` flushes buffered pages and protects the active open segment, but still scans closed files byte-by-byte instead of reading page headers in `O(1)` ([ROADMAP.md §1.3–1.4](ROADMAP.md#13-fix-truncate-to-use-o1-page-headers-and-protect-the-active-wal-file-)).
 - **`ByteBuffer` position**: `WALEntry` currently calls `rewind()` on a duplicate of the input buffer, reading from index `0` instead of the caller's current `position()` ([ROADMAP.md §1.5](ROADMAP.md#15-fix-bytebuffer-slicing-empty-payloads-input-validation-and-batch-atomicity-)).
 - **Rotation callbacks**: `FileRotationCallback` executes synchronously while holding the write lock ([ROADMAP.md §3.2](ROADMAP.md#32-non-blocking-file-rotation-callbacks--checkpoint-entry-decision-)).
 
