@@ -154,7 +154,7 @@ These write-path invariants are verified by fault-injection tests in `SpanningEn
 - **Non-interruptible writes & concurrent-read atomicity:** `writePagesToCurrentFile()` intentionally uses `RandomAccessFile.write(byte[], int, int)` instead of `FileChannel.write(...)` so an interrupted thread (`Thread.currentThread().isInterrupted()`) never triggers `ClosedByInterruptException` and poisons the shared WAL file descriptor across threads. Multi-page spanning flushes copy into a single contiguous `byte[]` (for batches `<= Integer.MAX_VALUE - 8`) so concurrent readers observe either the pre-flush file length or the complete `FIRST_PART`..`LAST_PART` sequence atomically.
 - **Single `fsync` per flush:** `flushCurrentPage()` returns `boolean flushed`; `sync()` and `close()` only issue a standalone `syncCurrentFile()` when no buffered pages were flushed, and `rotateFile()` relies on the preceding synced flush rather than calling `fsync` a second time.
 - **Lossless recovery on transient `IOException`:** If disk write or `fsync` fails in `flushBufferedPagesToDisk()`, the file is truncated and repositioned back to `filePositionBefore` (`setLength` + `seek`) and `currentFileLength` is restored, while `pendingPages` and `currentPageBuffer` remain intact so previously accepted entries persist losslessly on `sync()` retry. `writeEntryToCurrentPage()` and `writeSpanningEntry()` snapshot page state via the private Java 25 `PageStateSnapshot` record and roll back only the failed in-flight entry's mutations.
-- **Post-sync buffer reset & fail-fast rotation state:** `pendingPages.clear()`, `currentFileLength`, `metrics.incrementPagesWritten()`, and `resetCurrentPageBuffer()` all run immediately after `fsync` and **before** `rotateFile()`, so a rotation failure can never leave already-flushed pages in `currentPageBuffer` to be re-flushed on `sync()` / `close()`. `currentFileIndex` and `walFiles` only update once `openCurrentFile(nextFileIndex)` succeeds; if opening the replacement segment fails, `currentFile` remains `null` and `ensureActiveFileOpen()` fails fast with `WALException` on subsequent `createAndAppend()`, `createAndAppendBatch()`, `sync()`, `truncate()`, `readFrom()`/`readRange()`, and `close()` calls.
+- **Post-sync buffer reset & fail-fast rotation state:** `pendingPages.clear()`, `currentFileLength`, `metrics.incrementPagesWritten()`, and `resetCurrentPageBuffer()` all run immediately after `fsync` and **before** `rotateFile()`, so a rotation failure can never leave already-flushed pages in `currentPageBuffer` to be re-flushed on `sync()` / `close()`. `currentFileIndex` and `walFiles` only update once `openCurrentFile(nextFileIndex)` succeeds; if opening the replacement segment fails, `currentFile` remains `null` and `ensureActiveFileOpen()` fails fast with `WALException` on subsequent `createAndAppend()`, `createAndAppendBatch()`, `sync()`, `truncate()`, `readFrom()`/`readRange()`, and `close()` calls. Close failure precedence: a reader cleanup failure is the primary error (`Failed to release WAL readers during close`); a sync failure (`Failed to sync WAL during close`) is then added as its suppressed error, or becomes the primary when no reader failure occurred, and keeps the original IOException as its cause. If the replacement segment never opened, `close()` skips closing the absent handle instead of throwing `NullPointerException`.
 - **Flush invariant guards:** `flushBufferedPagesToDisk()` throws `IllegalStateException` if invoked with non-empty `pendingPages` and empty `currentPageBuffer`, with open `FIRST_PART`/`MIDDLE_PART` flags, or with non-empty `pendingPages` missing `LAST_PART`.
 
 ### Spanning Entries & Mixed-Page Packing
@@ -221,8 +221,11 @@ When subscribed:
    remain outstanding.
 3. **Bounded page reads:** `emitEntriesFromFile()` scans page headers linearly (`O(pages)`) up to
    the captured length. It copies blocks of multiple pages, targeting 64 KiB and always at least
-   one configured page. Each block resolves the segment's current path and copies bytes under a
-   short `lock.readLock()` hold; the file handle is closed before unlocking. Blocks never cross the
+   one configured page. Each block copies bytes under a short `lock.readLock()` hold, using the
+   subscription's reader-owned scan handle for the segment. The handle is opened lazily under that
+   lock, closed before the subscription switches to another segment, and kept across blocks of the
+   same segment until release, cancellation, error, or close. After retirement the next use reopens
+   the segment at its retired path. Blocks never cross the
    captured length. Header-only skips remain in place for pages that cannot overlap the query; page
    payloads are read on demand. Spanning parser state and CRC validation continue across blocks.
 4. **Callbacks outside locks:** `sink.next`, `sink.error`, and `sink.complete` run after read locks
@@ -280,6 +283,16 @@ On construction, `FileBasedWAL.initialize()`:
   pin is released, the retired file is deleted. Cleanup failures are retained for retry; unrelated
   reads and truncations log pending global cleanup failures and continue. Startup cleanup reclaims
   abandoned private files after a crash.
+- Retry rule: cleanup retries run only while retired segments exist or the write-locked
+  `retiredDirectoryPending` flag is set. The flag is set at startup when anything remains at the
+  reserved path (including links, unknown objects, or an uncertain lookup), and before every
+  retirement attempt. It clears only after the directory delete returns normally, including when it
+  was already absent. Idle reads therefore make no retirement filesystem calls; truncate does one
+  `NOFOLLOW_LINKS` stat of the reserved path. A non-empty directory keeps the flag set. The retry
+  delete uses the existing non-following `deleteIfExists`, so a link is removed and never followed.
+- Obstruction rule: `truncate()` checks the reserved path with `NOFOLLOW_LINKS` before any retry or
+  removal, and retirement re-checks it before `createDirectories`. A link or non-directory there
+  fails the operation with an `IOException` that names the path, and nothing is moved or followed.
 - Truncation does not lower `currentSequenceNumber`, `size()`, or change `isEmpty()`.
 - **Current limitations ([ROADMAP.md §1.3](ROADMAP.md#13-fix-truncate-to-use-o1-page-headers-and-protect-the-active-wal-file-)):**
   - `findMaxSequenceInFile()` scans the file byte-by-byte looking for `DATA_ENTRY == 1` instead of reading the last 45-byte page header in `O(1)`.
@@ -291,9 +304,9 @@ On construction, `FileBasedWAL.initialize()`:
 `FileBasedWAL` holds a `ReentrantReadWriteLock`:
 
 - **Guarded by `lock.writeLock()`:** append, batch append, sync, truncate, close, read admission/sync/snapshot/pinning, and holder release/retirement decisions.
-- **Guarded by `lock.readLock()`:** short resolution-and-copy operations for each page block or deferred page payload. The read lock is never held while invoking downstream callbacks.
+- **Guarded by `lock.readLock()`:** short resolution-and-copy operations for each page block or deferred page payload. The read lock is never held while invoking downstream callbacks. A subscription's scan handle is used only by its single producer under this lock. Its handles are closed under the write lock on release, cancellation, error, close, and before retirement moves a segment, so no handle is relied on across a rename.
 - `currentSequenceNumber` is `volatile`. Writers publish accepted single entries and each accepted batch member at the existing write-locked commit points. Each public getter reads the field once; close logging reads the segment map and sequence while holding the write lock.
-- `close()` marks the WAL closed and invalidates active read registrations under the write lock, without waiting for user callbacks. A reader may emit bytes already copied into its current block, then receives `WALException("WAL is closed")` before another disk block is copied. Operations admitted after close fail with that message; read publishers deliver it on subscription. Read-only accessors and the metrics object remain available.
+- `close()` marks the WAL closed and invalidates active read registrations under the write lock, without waiting for user callbacks. Invalidation releases each registration's pins and relies on the WAL-wide `closed` state, checked under the read lock before any disk block or deferred payload is copied. Subscriber cancellation is a separate signal and completes silently. A reader may emit bytes already copied into its current block, then receives `WALException("WAL is closed")` before another disk block is copied. Operations admitted after close fail with that message; read publishers deliver it on subscription. Read-only accessors and the metrics object remain available.
 - `size()` is the cumulative sequence count (`currentSequenceNumber + 1`), and `isEmpty()` means no sequence has been assigned (`currentSequenceNumber == -1`). Neither changes on truncate. A fully trimmed log can therefore replay no entries while reporting a positive size and `isEmpty() == false`.
 - No OS file lock prevents two JVM processes/instances from opening the same directory simultaneously ([ROADMAP.md §1.4](ROADMAP.md#14-crash-safe-recovery--exclusive-directory-locking-)).
 

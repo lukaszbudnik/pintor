@@ -192,7 +192,9 @@ try (WriteAheadLog wal = new FileBasedWAL(Paths.get("/path/to/wal"))) {
 Each subscription captures the retained segments and committed lengths after its pre-read sync.
 Appends after that snapshot appear in a later subscription. Complete or cancel a read while the WAL
 is open. If `close()` happens while a read needs another disk block, the read emits any entries
-already copied into its current block and then signals `WALException("WAL is closed")`. This makes
+already copied into its current block and then signals `WALException("WAL is closed")`. The same
+closed error covers the first disk block of a read and the deferred payload of a spanning entry,
+which are both disk reads; a read cancelled by its own subscriber completes silently. This makes
 close-time reads deterministic; callers that previously let subscriptions outlive the WAL should
 finish or cancel them inside its lifetime:
 
@@ -280,6 +282,11 @@ number is strictly less than `upToSequenceNumber`. Individual entries inside a f
 rewritten in place. A segment selected by an in-flight reader is moved to private retired storage
 until that reader completes or cancels; new subscriptions omit it. Truncation does not lower the
 instance's cumulative sequence count.
+
+If the reserved `.pintor-read-retired` path is a symbolic link or any object other than a directory
+when `truncate()` runs, or when a segment must be retired, the call fails with
+`WALException("Failed to truncate WAL")` whose cause is an `IOException` naming that path. Nothing is
+moved and nothing behind a link is touched; remove or rename the obstruction and retry.
 
 ```java
 wal.truncate(500L);

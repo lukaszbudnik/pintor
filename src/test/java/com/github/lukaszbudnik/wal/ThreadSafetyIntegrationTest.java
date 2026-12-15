@@ -2,8 +2,11 @@ package com.github.lukaszbudnik.wal;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -11,6 +14,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -881,6 +885,63 @@ class ThreadSafetyIntegrationTest {
   }
 
   @Test
+  void closeAfterReadAdmissionSignalsClosed() throws Exception {
+    // given
+    wal.close();
+    CountDownLatch admitted = new CountDownLatch(1);
+    CountDownLatch resume = new CountDownLatch(1);
+    FileBasedWAL localWal =
+        new FileBasedWAL(tempDir.resolve("close-after-admission"), 3 * 4096, (byte) 4) {
+          @Override
+          void afterReadAdmission() {
+            admitted.countDown();
+            try {
+              resume.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              throw new IllegalStateException(e);
+            }
+          }
+        };
+    localWal.createAndAppend(ByteBuffer.wrap(new byte[] {1}));
+
+    ExecutorService executor = newDaemonExecutor(2);
+    try {
+      Future<Throwable> readFuture =
+          executor.submit(
+              () -> {
+                try {
+                  Flux.from(localWal.readRange(0L, 0L)).collectList().block(Duration.ofSeconds(2));
+                  return null;
+                } catch (Throwable failure) {
+                  return Exceptions.unwrap(failure);
+                }
+              });
+      assertTrue(admitted.await(5, TimeUnit.SECONDS), "Reader was not admitted");
+
+      // when: close runs while the reader is admitted but has not yet emitted its first block
+      Future<Void> closeFuture =
+          executor.submit(
+              () -> {
+                localWal.close();
+                return null;
+              });
+      closeFuture.get(5, TimeUnit.SECONDS);
+      resume.countDown();
+
+      // then: the reader terminates with the closed error instead of stalling
+      Throwable failure = readFuture.get(5, TimeUnit.SECONDS);
+      assertInstanceOf(WALException.class, failure);
+      assertEquals("WAL is closed", failure.getMessage());
+    } finally {
+      resume.countDown();
+      executor.shutdownNow();
+      executor.awaitTermination(5, TimeUnit.SECONDS);
+      localWal.close();
+    }
+  }
+
+  @Test
   void corruptionInRetiredSegmentSignalsErrorAndReclaimsStorage() throws Exception {
     // given
     wal.close();
@@ -1044,7 +1105,11 @@ class ThreadSafetyIntegrationTest {
       assertDoesNotThrow(() -> localWal.truncate(0L));
 
       Files.delete(blocker);
-      Files.delete(retiredSeed);
+      assertTrue(Files.isDirectory(retiredSeed));
+      assertDoesNotThrow(() -> localWal.truncate(0L));
+      assertFalse(Files.exists(retiredSeed));
+      assertFalse(Files.exists(retiredDirectory));
+      assertFalse(Files.exists(localDirectory.resolve("wal-0.log")));
     } finally {
       release.countDown();
       executor.shutdownNow();
@@ -1052,6 +1117,435 @@ class ThreadSafetyIntegrationTest {
         localWal.close();
       }
     }
+  }
+
+  @Test
+  void bufferReuseKeepsEmittedBytesStable() throws Exception {
+    // given: 33 pages span three 64 KiB read blocks, so page slots are reused across blocks
+    wal.close();
+    FileBasedWAL localWal = new FileBasedWAL(tempDir.resolve("buffer-reuse"), 256 * 1024, (byte) 4);
+    try {
+      for (int i = 0; i < 33; i++) {
+        localWal.createAndAppend(ByteBuffer.wrap(seededPayload(i)));
+      }
+      localWal.sync();
+
+      // when
+      List<WALEntry> entries =
+          Flux.from(localWal.readFrom(0L)).collectList().block(Duration.ofSeconds(5));
+      List<WALEntry> narrow =
+          Flux.from(localWal.readRange(16L, 17L)).collectList().block(Duration.ofSeconds(5));
+
+      // then: every emitted entry keeps its own bytes after all blocks have been consumed
+      assertEquals(33, entries.size());
+      for (int i = 0; i < 33; i++) {
+        assertEquals(i, entries.get(i).getSequenceNumber());
+        assertArrayEquals(seededPayload(i), entries.get(i).getDataAsBytes());
+      }
+      assertEquals(List.of(16L, 17L), sequences(narrow));
+      assertArrayEquals(seededPayload(16), narrow.get(0).getDataAsBytes());
+      assertArrayEquals(seededPayload(17), narrow.get(1).getDataAsBytes());
+    } finally {
+      localWal.close();
+    }
+  }
+
+  // Counts reader-owned scan handle lifetimes per file name. Each close records whether the file
+  // still existed at that moment, so tests can prove the handle closed before any path change.
+  private static final class ScanCountingWAL extends FileBasedWAL {
+    final Map<String, AtomicInteger> opens = new ConcurrentHashMap<>();
+    final Map<String, AtomicInteger> closes = new ConcurrentHashMap<>();
+    final Map<String, AtomicInteger> duplicateCloses = new ConcurrentHashMap<>();
+    final ConcurrentLinkedQueue<String> closeEvents = new ConcurrentLinkedQueue<>();
+
+    ScanCountingWAL(Path directory, int maxFileSize, byte pageSizeKB) throws WALException {
+      super(directory, maxFileSize, pageSizeKB);
+    }
+
+    @Override
+    RandomAccessFile openReadFile(Path path) throws IOException {
+      String name = path.getFileName().toString();
+      opens.computeIfAbsent(name, key -> new AtomicInteger()).incrementAndGet();
+      return new RandomAccessFile(path.toFile(), "r") {
+        private boolean closedOnce;
+
+        @Override
+        public void close() throws IOException {
+          if (closedOnce) {
+            duplicateCloses.computeIfAbsent(name, key -> new AtomicInteger()).incrementAndGet();
+            return;
+          }
+          closedOnce = true;
+          closeEvents.add(name + "|" + Files.exists(path));
+          closes.computeIfAbsent(name, key -> new AtomicInteger()).incrementAndGet();
+          super.close();
+        }
+      };
+    }
+
+    int opened(String name) {
+      return count(opens, name);
+    }
+
+    int closed(String name) {
+      return count(closes, name);
+    }
+
+    int retiredOpened() {
+      return countRetired(opens);
+    }
+
+    int retiredClosed() {
+      return countRetired(closes);
+    }
+
+    int duplicates() {
+      return duplicateCloses.values().stream().mapToInt(AtomicInteger::get).sum();
+    }
+
+    private static int count(Map<String, AtomicInteger> counts, String name) {
+      AtomicInteger value = counts.get(name);
+      return value == null ? 0 : value.get();
+    }
+
+    private static int countRetired(Map<String, AtomicInteger> counts) {
+      return counts.entrySet().stream()
+          .filter(entry -> entry.getKey().endsWith(".retired"))
+          .mapToInt(entry -> entry.getValue().get())
+          .sum();
+    }
+  }
+
+  private static void appendSeventeenPagesAndTail(FileBasedWAL localWal) throws Exception {
+    for (int i = 0; i < 17; i++) {
+      localWal.createAndAppend(ByteBuffer.wrap(seededPayload(i)));
+    }
+    localWal.createAndAppend(ByteBuffer.wrap("tail".getBytes()));
+    localWal.sync();
+  }
+
+  @Test
+  void scanHandleReusedAndReleased() throws Exception {
+    // given
+    wal.close();
+    ScanCountingWAL localWal =
+        new ScanCountingWAL(tempDir.resolve("scan-reuse"), 17 * 4096, (byte) 4);
+    try {
+      appendSeventeenPagesAndTail(localWal);
+
+      // when: a plain scan of segment 0 spans two blocks
+      List<WALEntry> entries =
+          Flux.from(localWal.readRange(0L, 16L)).collectList().block(Duration.ofSeconds(5));
+
+      // then: one open and one close for the whole subscription
+      assertEquals(17, entries.size());
+      for (int i = 0; i < 17; i++) {
+        assertArrayEquals(seededPayload(i), entries.get(i).getDataAsBytes());
+      }
+      assertEquals(1, localWal.opened("wal-0.log"));
+      assertEquals(1, localWal.closed("wal-0.log"));
+      assertEquals(0, localWal.duplicates());
+    } finally {
+      localWal.close();
+    }
+
+    // when: a fresh instance takes one entry and cancels; cancellation releases the handle
+    ScanCountingWAL cancelled =
+        new ScanCountingWAL(tempDir.resolve("scan-cancel"), 17 * 4096, (byte) 4);
+    try {
+      appendSeventeenPagesAndTail(cancelled);
+      List<WALEntry> first =
+          Flux.from(cancelled.readRange(0L, 16L))
+              .take(1)
+              .collectList()
+              .block(Duration.ofSeconds(5));
+
+      // then: the handle is closed by cancellation, before any WAL close
+      assertEquals(1, first.size());
+      assertEquals(1, cancelled.opened("wal-0.log"));
+      assertEquals(1, cancelled.closed("wal-0.log"));
+    } finally {
+      cancelled.close();
+    }
+
+    // when: a fresh instance hits a CRC error on page 0 of segment 0
+    Path corruptDirectory = tempDir.resolve("scan-corrupt");
+    ScanCountingWAL seeded = new ScanCountingWAL(corruptDirectory, 17 * 4096, (byte) 4);
+    appendSeventeenPagesAndTail(seeded);
+    seeded.close();
+    Path segment = corruptDirectory.resolve("wal-0.log");
+    byte[] bytes = Files.readAllBytes(segment);
+    bytes[WALPageHeader.HEADER_SIZE + FileBasedWAL.ENTRY_HEADER_SIZE] ^= 0x01;
+    Files.write(segment, bytes);
+    ScanCountingWAL corrupted = new ScanCountingWAL(corruptDirectory, 17 * 4096, (byte) 4);
+    try {
+      RuntimeException failure =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  Flux.from(corrupted.readRange(0L, 16L))
+                      .collectList()
+                      .block(Duration.ofSeconds(5)));
+
+      // then: the CRC error is reported and its handle is released without a WAL close
+      WALException corruption = (WALException) Exceptions.unwrap(failure);
+      assertTrue(corruption.getCause().getMessage().contains("CRC32"));
+      assertEquals(1, corrupted.opened("wal-0.log"));
+      assertEquals(1, corrupted.closed("wal-0.log"));
+    } finally {
+      corrupted.close();
+    }
+  }
+
+  @Test
+  void pausedCloseReleasesScanHandle() throws Exception {
+    // given: a reader is paused on block 1 with its scan handle open
+    wal.close();
+    ScanCountingWAL localWal =
+        new ScanCountingWAL(tempDir.resolve("paused-close"), 17 * 4096, (byte) 4);
+    appendSeventeenPagesAndTail(localWal);
+    CountDownLatch paused = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    CountDownLatch finished = new CountDownLatch(1);
+    ExecutorService executor = newDaemonExecutor(1);
+    try {
+      Future<List<WALEntry>> reader =
+          submitPausedRead(executor, localWal.readRange(0L, 16L), paused, release, finished);
+      assertTrue(paused.await(5, TimeUnit.SECONDS));
+      assertEquals(1, localWal.opened("wal-0.log"));
+      assertEquals(0, localWal.closed("wal-0.log"));
+
+      // when: close runs while the reader is paused
+      localWal.close();
+
+      // then: the handle closed inside close, while wal-0.log still existed
+      assertEquals(1, localWal.closed("wal-0.log"));
+      assertEquals(List.of("wal-0.log|true"), List.copyOf(localWal.closeEvents));
+
+      // when: the reader resumes and needs its second block
+      release.countDown();
+      ExecutionException failure =
+          assertThrows(ExecutionException.class, () -> reader.get(5, TimeUnit.SECONDS));
+
+      // then: the second block reports the closed WAL without reopening, and nothing closes twice
+      WALException closedFailure = (WALException) Exceptions.unwrap(failure.getCause());
+      assertEquals("WAL is closed", closedFailure.getMessage());
+      assertTrue(finished.await(5, TimeUnit.SECONDS));
+      assertEquals(1, localWal.opened("wal-0.log"));
+      assertEquals(1, localWal.closed("wal-0.log"));
+      assertEquals(0, localWal.duplicates());
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+      executor.awaitTermination(5, TimeUnit.SECONDS);
+      localWal.close();
+    }
+  }
+
+  @Test
+  void pausedTruncateReopensRetiredHandle() throws Exception {
+    // given: a reader is paused on block 1 with its scan handle open on segment 0
+    wal.close();
+    Path directory = tempDir.resolve("paused-truncate");
+    ScanCountingWAL localWal = new ScanCountingWAL(directory, 17 * 4096, (byte) 4);
+    appendSeventeenPagesAndTail(localWal);
+    CountDownLatch paused = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    CountDownLatch finished = new CountDownLatch(1);
+    ExecutorService executor = newDaemonExecutor(1);
+    try {
+      Future<List<WALEntry>> reader =
+          submitPausedRead(executor, localWal.readRange(0L, 16L), paused, release, finished);
+      assertTrue(paused.await(5, TimeUnit.SECONDS));
+
+      // when: truncate retires the pinned segment while the reader is paused
+      localWal.truncate(Long.MAX_VALUE);
+
+      // then: retirement closed the handle while wal-0.log still existed, before moving it
+      assertEquals(1, localWal.closed("wal-0.log"));
+      assertEquals(List.of("wal-0.log|true"), List.copyOf(localWal.closeEvents));
+      assertFalse(Files.exists(directory.resolve("wal-0.log")));
+
+      // when: the reader resumes and reads its second block through the retired path
+      release.countDown();
+      List<WALEntry> entries = reader.get(5, TimeUnit.SECONDS);
+      assertTrue(finished.await(5, TimeUnit.SECONDS));
+
+      // then: the view is intact, the retired path was opened and closed once, and nothing leaked
+      assertEquals(17, entries.size());
+      for (int i = 0; i < 17; i++) {
+        assertEquals(i, entries.get(i).getSequenceNumber());
+        assertArrayEquals(seededPayload(i), entries.get(i).getDataAsBytes());
+      }
+      assertEquals(1, localWal.opened("wal-0.log"));
+      assertEquals(1, localWal.closed("wal-0.log"));
+      assertEquals(1, localWal.retiredOpened());
+      assertEquals(1, localWal.retiredClosed());
+      assertEquals(0, localWal.duplicates());
+      assertFalse(Files.exists(directory.resolve(".pintor-read-retired")));
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+      executor.awaitTermination(5, TimeUnit.SECONDS);
+      localWal.close();
+    }
+  }
+
+  @Test
+  void truncateRejectsLateRetirementLink() throws Exception {
+    runTruncateRejectsLateRetirementObstruction(tempDir.resolve("late-retirement-link"), true);
+  }
+
+  @Test
+  void truncateRejectsLateRetirementFile() throws Exception {
+    runTruncateRejectsLateRetirementObstruction(tempDir.resolve("late-retirement-file"), false);
+  }
+
+  private static void runTruncateRejectsLateRetirementObstruction(
+      Path localDirectory, boolean asSymlink) throws Exception {
+    int entryCount = 17;
+    FileBasedWAL localWal = new FileBasedWAL(localDirectory, entryCount * 4096, (byte) 4);
+    Path retiredPath = localDirectory.resolve(".pintor-read-retired");
+    Path siblingTarget = localDirectory.resolveSibling(localDirectory.getFileName() + "-target");
+    ExecutorService executor = newDaemonExecutor(1);
+    try {
+      for (int i = 0; i < entryCount; i++) {
+        localWal.createAndAppend(ByteBuffer.wrap(seededPayload(i)));
+      }
+      localWal.createAndAppend(ByteBuffer.wrap("tail".getBytes()));
+      localWal.sync();
+      Path canonical = localDirectory.resolve("wal-0.log");
+      byte[] canonicalBytes = Files.readAllBytes(canonical);
+
+      CountDownLatch paused = new CountDownLatch(1);
+      CountDownLatch release = new CountDownLatch(1);
+      CountDownLatch finished = new CountDownLatch(1);
+      Future<List<WALEntry>> reader =
+          submitPausedRead(executor, localWal.readFrom(0L), paused, release, finished);
+      assertTrue(paused.await(5, TimeUnit.SECONDS));
+
+      // when: an obstruction appears at the reserved path after admission and before truncate
+      Files.createDirectories(siblingTarget);
+      if (asSymlink) {
+        Files.createSymbolicLink(retiredPath, siblingTarget);
+      } else {
+        Files.write(retiredPath, new byte[] {9});
+      }
+      WALException failure =
+          assertThrows(WALException.class, () -> localWal.truncate(Long.MAX_VALUE));
+
+      // then: truncation fails with the path named, and nothing was moved, followed or changed
+      assertEquals("Failed to truncate WAL", failure.getMessage());
+      assertInstanceOf(IOException.class, failure.getCause());
+      assertTrue(failure.getCause().getMessage().contains(retiredPath.toString()));
+      assertArrayEquals(canonicalBytes, Files.readAllBytes(canonical));
+      assertTrue(Files.exists(retiredPath, LinkOption.NOFOLLOW_LINKS));
+      if (asSymlink) {
+        assertTrue(Files.isSymbolicLink(retiredPath));
+      } else {
+        assertArrayEquals(new byte[] {9}, Files.readAllBytes(retiredPath));
+      }
+      try (var moved = Files.list(siblingTarget)) {
+        assertEquals(0L, moved.count());
+      }
+
+      // then: remove only the test obstruction, then release and verify the paused reader
+      Files.delete(retiredPath);
+      release.countDown();
+      List<WALEntry> entries = reader.get(5, TimeUnit.SECONDS);
+      assertTrue(finished.await(5, TimeUnit.SECONDS));
+      assertSeededEntries(entries, entryCount);
+    } finally {
+      Files.deleteIfExists(retiredPath);
+      executor.shutdownNow();
+      if (executor.awaitTermination(5, TimeUnit.SECONDS)) {
+        localWal.close();
+      }
+    }
+  }
+
+  @Test
+  void multiBlockReadersSurviveTruncate() throws Exception {
+    // given
+    wal.close();
+    for (int repeat = 0; repeat < 3; repeat++) {
+      runMultiBlockReadersSurviveTruncate(tempDir.resolve("multi-block-" + repeat));
+    }
+  }
+
+  private static void runMultiBlockReadersSurviveTruncate(Path localDirectory) throws Exception {
+    int entryCount = 17;
+    FileBasedWAL localWal = new FileBasedWAL(localDirectory, entryCount * 4096, (byte) 4);
+    try {
+      for (int i = 0; i < entryCount; i++) {
+        localWal.createAndAppend(ByteBuffer.wrap(seededPayload(i)));
+      }
+      localWal.createAndAppend(ByteBuffer.wrap("tail".getBytes()));
+      localWal.sync();
+      assertEquals(entryCount * 4096L, Files.size(localDirectory.resolve("wal-0.log")));
+      assertTrue(Files.exists(localDirectory.resolve("wal-1.log")));
+
+      Publisher<WALEntry> sharedPublisher = localWal.readFrom(0L);
+      CountDownLatch pausedReaders = new CountDownLatch(2);
+      CountDownLatch releaseReaders = new CountDownLatch(1);
+      CountDownLatch readersFinished = new CountDownLatch(2);
+      ExecutorService executor = newDaemonExecutor(3);
+      try {
+        Future<List<WALEntry>> firstReader =
+            submitPausedRead(
+                executor, sharedPublisher, pausedReaders, releaseReaders, readersFinished);
+        Future<List<WALEntry>> secondReader =
+            submitPausedRead(
+                executor, sharedPublisher, pausedReaders, releaseReaders, readersFinished);
+        assertTrue(pausedReaders.await(5, TimeUnit.SECONDS));
+
+        // when: truncate while both readers are paused on the first block of segment 0
+        Future<List<WALEntry>> freshRead =
+            executor.submit(
+                () -> {
+                  localWal.truncate(Long.MAX_VALUE);
+                  return Flux.from(localWal.readFrom(0L))
+                      .collectList()
+                      .block(Duration.ofSeconds(5));
+                });
+
+        // then: fresh reads see only the live tail and segment 0 is retired, not deleted
+        assertEquals(List.of((long) entryCount), sequences(freshRead.get(5, TimeUnit.SECONDS)));
+        assertFalse(Files.exists(localDirectory.resolve("wal-0.log")));
+        Path retiredDirectory = localDirectory.resolve(".pintor-read-retired");
+        assertEquals(1L, countFiles(retiredDirectory));
+
+        releaseReaders.countDown();
+        List<WALEntry> firstEntries = firstReader.get(5, TimeUnit.SECONDS);
+        List<WALEntry> secondEntries = secondReader.get(5, TimeUnit.SECONDS);
+        assertTrue(readersFinished.await(5, TimeUnit.SECONDS));
+        assertSeededEntries(firstEntries, entryCount);
+        assertSeededEntries(secondEntries, entryCount);
+        assertFalse(Files.exists(retiredDirectory));
+      } finally {
+        releaseReaders.countDown();
+        executor.shutdownNow();
+        executor.awaitTermination(5, TimeUnit.SECONDS);
+      }
+    } finally {
+      localWal.close();
+    }
+  }
+
+  private static byte[] seededPayload(int index) {
+    byte[] payload = new byte[4026];
+    Arrays.fill(payload, (byte) (20 + index));
+    return payload;
+  }
+
+  private static void assertSeededEntries(List<WALEntry> entries, int entryCount) {
+    assertEquals(entryCount + 1, entries.size());
+    for (int i = 0; i < entryCount; i++) {
+      assertEquals(i, entries.get(i).getSequenceNumber());
+      assertArrayEquals(seededPayload(i), entries.get(i).getDataAsBytes());
+    }
+    assertEquals(entryCount, entries.get(entryCount).getSequenceNumber());
+    assertEquals("tail", new String(entries.get(entryCount).getDataAsBytes()));
   }
 
   private static Future<List<WALEntry>> submitPausedRead(
