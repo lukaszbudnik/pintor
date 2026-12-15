@@ -11,6 +11,7 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -577,6 +578,78 @@ class SpanningEntryTest {
     }
 
     assertReadFailsWith(dir, "incomplete spanning entry");
+  }
+
+  @Test
+  void deferredLastPayloadAfterClose(@TempDir Path dir) throws Exception {
+    assertDeferredPayloadAfterCloseFailsDirectly(
+        dir.resolve("deferred-last"), 5000, WALPageHeader.LAST_PART);
+  }
+
+  @Test
+  void deferredMiddlePayloadAfterClose(@TempDir Path dir) throws Exception {
+    assertDeferredPayloadAfterCloseFailsDirectly(
+        dir.resolve("deferred-middle"), 9000, WALPageHeader.MIDDLE_PART);
+  }
+
+  private static void assertDeferredPayloadAfterCloseFailsDirectly(
+      Path dir, int payloadSize, byte pageOneFlags) throws Exception {
+    int pageSize = 4096;
+    FileBasedWAL localWal = new FileBasedWAL(dir, 65536, (byte) 4);
+    try {
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[1]));
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[payloadSize]));
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[1]));
+      localWal.sync();
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[1]));
+      localWal.sync();
+
+      // given: page 1 holds the spanning entry's continuation; rewrite its header with a timestamp
+      // that misses the requested range but keeps a valid CRC, so the payload must be read later
+      Path walFile = dir.resolve("wal-0.log");
+      List<WALPageHeader> headers = readPageHeaders(walFile, pageSize);
+      assertEquals(WALPageHeader.FIRST_PART, headers.get(0).getContinuationFlags());
+      WALPageHeader pageOne = headers.get(1);
+      assertEquals(pageOneFlags, pageOne.getContinuationFlags());
+      try (RandomAccessFile raf = new RandomAccessFile(walFile.toFile(), "rw")) {
+        raf.seek(pageSize);
+        raf.write(
+            new WALPageHeader(
+                    pageOne.getFirstSequence(),
+                    pageOne.getLastSequence(),
+                    pageOne.getFirstTimestamp(),
+                    Instant.ofEpochMilli(-1),
+                    pageOne.getEntryCount(),
+                    pageOne.getContinuationFlags(),
+                    pageOne.getPageSizeKB())
+                .serialize());
+      }
+
+      // when: close runs after the first entry is copied and before the deferred payload load
+      AtomicInteger closeCalls = new AtomicInteger();
+
+      // then: only sequence 0 is emitted, followed by the direct closed error
+      StepVerifier.create(
+              Flux.from(localWal.readRange(Instant.EPOCH, Instant.MAX))
+                  .doOnNext(
+                      entry -> {
+                        if (entry.getSequenceNumber() == 0L) {
+                          closeCalls.incrementAndGet();
+                          assertDoesNotThrow(localWal::close);
+                        }
+                      }))
+          .expectNextMatches(entry -> entry.getSequenceNumber() == 0L)
+          .expectErrorSatisfies(
+              error -> {
+                assertInstanceOf(WALException.class, error);
+                assertEquals("WAL is closed", error.getMessage());
+                assertNull(error.getCause());
+              })
+          .verify(Duration.ofSeconds(5));
+      assertEquals(1, closeCalls.get());
+    } finally {
+      localWal.close();
+    }
   }
 
   private static WALException assertReadFailsWith(Path dir, String expectedSubstring)

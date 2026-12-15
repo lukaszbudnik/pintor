@@ -102,7 +102,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - [x] All disabled/stubbed assertions in `SpanningEntryTest` and `ContinuationFlagTest` are restored and passing.
 - [x] Existing `BackwardCompatibilityTest` fixtures continue to pass.
 
-### 1.2 Fix read concurrency, visibility, `size()`, and post-`close()` safety ⬜
+### 1.2 Fix read concurrency, visibility, `size()`, and post-`close()` safety ✅ (2026-12-12)
 
 **Problem:**
 - `readRange()` and `findOverlappingFiles()` iterate the non-thread-safe `TreeMap` `walFiles` and read WAL files **without acquiring `lock.readLock()`** (contradicting `ARCHITECTURE.md`). Concurrent `rotateFile()` (`walFiles.put`) or `truncate()` (`walFiles.remove` + `Files.deleteIfExists`) can trigger `ConcurrentModificationException` or `NoSuchFileException`.
@@ -117,9 +117,9 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - Expand `ThreadSafetyIntegrationTest` to hammer concurrent writers + readers + `sync()` + `rotateFile()` + `truncate()` simultaneously.
 
 **Acceptance criteria:**
-- [ ] Stress test with concurrent writers, readers, rotations, and truncations completes with zero exceptions or missing/corrupted entries.
-- [ ] Operations invoked after `close()` throw `WALException` (not `NullPointerException`); repeated `close()` remains a safe no-op.
-- [ ] `size()` and `isEmpty()` semantics after `truncate()` are accurate and covered by unit tests.
+- [x] Stress test with concurrent writers, readers, rotations, and truncations completes with zero exceptions or missing/corrupted entries.
+- [x] Operations invoked after `close()` throw `WALException` (not `NullPointerException`); repeated `close()` remains a safe no-op.
+- [x] `size()` and `isEmpty()` semantics after `truncate()` are accurate and covered by unit tests.
 
 ### 1.3 Fix `truncate()` to use O(1) page headers and protect the active WAL file ⬜
 
@@ -136,6 +136,8 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - [ ] `truncate()` determines each file's max sequence in O(1) via the last `WALPageHeader` (no byte-by-byte payload scanning).
 - [ ] Binary payloads filled with `0x01` bytes do not confuse `truncate()`.
 - [ ] `truncate()` never leaves `currentFile` pointing to a deleted file; subsequent appends and restarts recover cleanly.
+
+**Known limitation:** Full truncation can leave only an empty active segment; reopening then reuses sequence `0`, which can cause checkpoint consumers to skip data. This is a separate recovery defect relevant to the [“subsequent appends and restarts recover cleanly” criterion above](#13-fix-truncate-to-use-o1-page-headers-and-protect-the-active-wal-file-), characterized by [`knownLimitation_fullTruncateThenReopenReusesSequenceZero`](src/test/java/com/github/lukaszbudnik/wal/FileBasedWALTest.java#L621).
 
 ### 1.4 Crash-safe recovery & exclusive directory locking ⬜
 
