@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -641,12 +642,74 @@ class SpanningEntryTest {
           .expectNextMatches(entry -> entry.getSequenceNumber() == 0L)
           .expectErrorSatisfies(
               error -> {
-                assertInstanceOf(WALException.class, error);
+                assertEquals(WALException.class, error.getClass());
                 assertEquals("WAL is closed", error.getMessage());
                 assertNull(error.getCause());
               })
           .verify(Duration.ofSeconds(5));
       assertEquals(1, closeCalls.get());
+    } finally {
+      localWal.close();
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void deferredPayloadUnavailableSegmentFailsDirectly(@TempDir Path dir) throws Exception {
+    int pageSize = 4096;
+    FileBasedWAL localWal = new FileBasedWAL(dir, 65536, (byte) 4);
+    try {
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[1]));
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[5000]));
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[1]));
+      localWal.sync();
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[1]));
+      localWal.sync();
+
+      // Rewrite page 1 header timestamp to miss the query range so payload loading is deferred.
+      Path walFile = dir.resolve("wal-0.log");
+      List<WALPageHeader> headers = readPageHeaders(walFile, pageSize);
+      WALPageHeader pageOne = headers.get(1);
+      try (RandomAccessFile raf = new RandomAccessFile(walFile.toFile(), "rw")) {
+        raf.seek(pageSize);
+        raf.write(
+            new WALPageHeader(
+                    pageOne.getFirstSequence(),
+                    pageOne.getLastSequence(),
+                    pageOne.getFirstTimestamp(),
+                    Instant.ofEpochMilli(-1),
+                    pageOne.getEntryCount(),
+                    pageOne.getContinuationFlags(),
+                    pageOne.getPageSizeKB())
+                .serialize());
+      }
+
+      Field walFilesField = FileBasedWAL.class.getDeclaredField("walFiles");
+      walFilesField.setAccessible(true);
+      Map<Integer, ?> walFiles = (Map<Integer, ?>) walFilesField.get(localWal);
+
+      // Remove segment 0 from the live map without retiring it, simulating an unavailable segment
+      // right before the deferred payload read runs.
+      StepVerifier.create(
+              Flux.from(localWal.readRange(Instant.EPOCH, Instant.MAX))
+                  .doOnNext(
+                      entry -> {
+                        if (entry.getSequenceNumber() == 0L) {
+                          walFiles.remove(0);
+                        }
+                      }))
+          .expectNextMatches(entry -> entry.getSequenceNumber() == 0L)
+          .expectErrorSatisfies(
+              error -> {
+                assertEquals(WALException.class, error.getClass());
+                assertTrue(
+                    error.getMessage().startsWith("WAL segment is no longer available:"),
+                    () -> "Unexpected error message: " + error.getMessage());
+                assertFalse(
+                    error.getMessage().contains("Corrupted page"),
+                    () -> "Non-corruption error must not be wrapped: " + error.getMessage());
+              })
+          .verify(Duration.ofSeconds(5));
     } finally {
       localWal.close();
     }

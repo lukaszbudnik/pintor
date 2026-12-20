@@ -17,6 +17,7 @@ All classes live in package `com.github.lukaszbudnik.wal`:
 ```
 WriteAheadLog (public interface, extends AutoCloseable)
  └── FileBasedWAL (public implementation)
+      ├── RetiredSegmentStorage (package-private retired-segment directory/file lifecycle)
       ├── WALPageHeader (package-private 45-byte page header + CRC32)
       ├── WALEntry (public entry POJO + package-private deserializer)
       ├── WALMetrics (public AtomicLong operational counters)
@@ -209,32 +210,44 @@ metric meaning.
 
 When subscribed:
 1. **Admission and snapshot:** Under `lock.writeLock()`, the reader checks that the WAL is open,
-   validates the range, flushes the active page, snapshots the ordered live segment identities and
-   their committed lengths, selects overlapping segments with the file-level binary search, and
-   pins those selected identities before releasing the lock. A missing file in this captured view
-   is an error with path context, not silently filtered out.
+   validates the range, flushes the active page, and captures an `O(1)` in-memory snapshot of the
+   ordered live segment identities and their lengths (using `currentFileLength` for the active
+   segment and cached `closedLength` on rotated/discovered segments, with zero `Files.size()`
+   syscalls). It then atomically downgrades `lock.writeLock()` to `lock.readLock()` so file-level
+   binary-search disk I/O and atomic `AtomicInteger` pin registration execute concurrently across
+   readers while still blocking `truncate()` and `close()` from retiring or deleting candidate
+   segments until pins are registered. A missing file probed in this captured view fails with a
+   `WALException` naming the path, not silently skipped.
 2. **File selection:** `findOverlappingFiles()` runs two binary searches
-   (`findFirstOverlappingFile` and `findLastOverlappingFile`) over the captured view using the first
-   and last 45-byte page headers. Captured segment lengths are used for every probe and for later
-   parsing. File selection remains `O(log(files))`; the two-probe and file-scan metric details
-   tracked in [ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)
+   (`findFirstOverlappingFile` and `findLastOverlappingFile`) over the captured view under
+   `lock.readLock()` using the first and last 45-byte page headers. Captured segment lengths are
+   used for every probe and for later parsing. File selection remains `O(log(files))`; the
+   two-probe and file-scan metric details tracked in
+   [ROADMAP.md §2.1](ROADMAP.md#21-implement-real-page-level-binary-search--fix-scan-metrics--file-io-)
    remain outstanding.
 3. **Bounded page reads:** `emitEntriesFromFile()` scans page headers linearly (`O(pages)`) up to
-   the captured length. It copies blocks of multiple pages, targeting 64 KiB and always at least
-   one configured page. Each block copies bytes under a short `lock.readLock()` hold, using the
-   subscription's reader-owned scan handle for the segment. The handle is opened lazily under that
-   lock, closed before the subscription switches to another segment, and kept across blocks of the
-   same segment until release, cancellation, error, or close. After retirement the next use reopens
-   the segment at its retired path. Blocks never cross the
-   captured length. Header-only skips remain in place for pages that cannot overlap the query; page
-   payloads are read on demand. Spanning parser state and CRC validation continue across blocks.
+   the captured length and propagates `WALException`/`IOException` directly to `readRange()` so the
+   first segment error terminates the stream immediately without entering later segments or emitting
+   duplicate `sink.error()` signals. It copies blocks of multiple pages, targeting 64 KiB and
+   always at least one configured page. Each block copies bytes under a short `lock.readLock()`
+   hold, using the subscription's reader-owned scan handle for the segment (via shared
+   `resolveScanFileLocked()` validation). The handle is opened lazily under that lock, closed before
+   the subscription switches to another segment, and kept across blocks of the same segment until
+   release, cancellation, error, or close. After retirement the next use reopens the segment at its
+   retired path. Blocks never cross the captured length. Header-only skips remain in place for pages
+   that cannot overlap the query and pages with invalid continuation flags skip eager payload I/O;
+   page payloads are read on demand outside the corruption wrapper so closed and
+   unavailable-segment `WALException`s propagate unwrapped. Spanning parser state and CRC
+   validation continue across blocks.
 4. **Callbacks outside locks:** `sink.next`, `sink.error`, and `sink.complete` run after read locks
    are released. A downstream callback can append, sync, read, truncate, or close the WAL without
    a read-lock reentry deadlock.
 5. **Registration release:** Completion, error, and cancellation release each subscription's pins
-   once. A producer `finally` is a backstop. If truncation removes a selected closed segment, it
-   moves it to `.pintor-read-retired/` while pinned; the last release deletes it. A later open
-   removes strictly recognized abandoned regular files from this private directory.
+   once via a unified `releaseReadHolderInternal()` path; a `volatile` `released` flag lets
+   post-completion `onDispose` and `finally` calls fast-return without acquiring `lock.writeLock()`.
+   If truncation removes a selected closed segment, it moves it to `.pintor-read-retired/` while
+   pinned; the last release deletes it. A later open removes strictly recognized abandoned regular
+   files from this private directory via `RetiredSegmentStorage`.
 
 Downstream demand still does not throttle disk reads: the source emits synchronously through
 `Flux.create(..., BUFFER)` and may buffer entries in heap memory ([ROADMAP.md §2.2](ROADMAP.md#22-honor-reactive-streams-backpressure-in-readrange--readfrom-)).
@@ -284,12 +297,14 @@ On construction, `FileBasedWAL.initialize()`:
   reads and truncations log pending global cleanup failures and continue. Startup cleanup reclaims
   abandoned private files after a crash.
 - Retry rule: cleanup retries run only while retired segments exist or the write-locked
-  `retiredDirectoryPending` flag is set. The flag is set at startup when anything remains at the
-  reserved path (including links, unknown objects, or an uncertain lookup), and before every
-  retirement attempt. It clears only after the directory delete returns normally, including when it
-  was already absent. Idle reads therefore make no retirement filesystem calls; truncate does one
-  `NOFOLLOW_LINKS` stat of the reserved path. A non-empty directory keeps the flag set. The retry
-  delete uses the existing non-following `deleteIfExists`, so a link is removed and never followed.
+  `RetiredSegmentStorage.directoryPending` flag is set. The flag is set at startup only when
+  `.pintor-read-retired/` is a real directory that survives initial cleanup (never for symlinks or
+  non-directory files), and before every retirement attempt. It clears when the path is absent, is
+  no longer a real directory, or after `deleteIfExists` removes the empty directory. Idle reads
+  therefore make no retirement filesystem calls; truncate does one `NOFOLLOW_LINKS` stat of the
+  reserved path. A non-empty directory keeps the flag set. `deleteDirectoryIfEmpty()` re-checks
+  `BasicFileAttributes` with `NOFOLLOW_LINKS` before deleting, so symlinks and non-directory files
+  at `.pintor-read-retired` are never unlinked by `readFrom()` or `close()`.
 - Obstruction rule: `truncate()` checks the reserved path with `NOFOLLOW_LINKS` before any retry or
   removal, and retirement re-checks it before `createDirectories`. A link or non-directory there
   fails the operation with an `IOException` that names the path, and nothing is moved or followed.
@@ -303,8 +318,8 @@ On construction, `FileBasedWAL.initialize()`:
 
 `FileBasedWAL` holds a `ReentrantReadWriteLock`:
 
-- **Guarded by `lock.writeLock()`:** append, batch append, sync, truncate, close, read admission/sync/snapshot/pinning, and holder release/retirement decisions.
-- **Guarded by `lock.readLock()`:** short resolution-and-copy operations for each page block or deferred page payload. The read lock is never held while invoking downstream callbacks. A subscription's scan handle is used only by its single producer under this lock. Its handles are closed under the write lock on release, cancellation, error, close, and before retirement moves a segment, so no handle is relied on across a rename.
+- **Guarded by `lock.writeLock()`:** append, batch append, sync, truncate, close, read admission/sync/in-memory snapshot capture, and holder release/retirement decisions.
+- **Guarded by `lock.readLock()`:** concurrent binary-search overlap probes, atomic `AtomicInteger` reader-pin acquisition (via downgraded `writeLock -> readLock`), and short resolution-and-copy operations for each page block or deferred page payload. `activeReadHolders` uses `ConcurrentHashMap.newKeySet()` and `ReadHolder` state flags (`registered`, `cancelled`, `released`) are `volatile`. The read lock is never held while invoking downstream callbacks. A subscription's scan handle is used only by its single producer under this lock. Its handles are closed under the write lock on release, cancellation, error, close, and before retirement moves a segment, so no handle is relied on across a rename.
 - `currentSequenceNumber` is `volatile`. Writers publish accepted single entries and each accepted batch member at the existing write-locked commit points. Each public getter reads the field once; close logging reads the segment map and sequence while holding the write lock.
 - `close()` marks the WAL closed and invalidates active read registrations under the write lock, without waiting for user callbacks. Invalidation releases each registration's pins and relies on the WAL-wide `closed` state, checked under the read lock before any disk block or deferred payload is copied. Subscriber cancellation is a separate signal and completes silently. A reader may emit bytes already copied into its current block, then receives `WALException("WAL is closed")` before another disk block is copied. Operations admitted after close fail with that message; read publishers deliver it on subscription. Read-only accessors and the metrics object remain available.
 - `size()` is the cumulative sequence count (`currentSequenceNumber + 1`), and `isEmpty()` means no sequence has been assigned (`currentSequenceNumber == -1`). Neither changes on truncate. A fully trimmed log can therefore replay no entries while reporting a positive size and `isEmpty() == false`.

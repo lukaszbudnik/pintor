@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -17,13 +18,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -1427,7 +1426,11 @@ class ThreadSafetyIntegrationTest {
       // when: an obstruction appears at the reserved path after admission and before truncate
       Files.createDirectories(siblingTarget);
       if (asSymlink) {
-        Files.createSymbolicLink(retiredPath, siblingTarget);
+        try {
+          Files.createSymbolicLink(retiredPath, siblingTarget);
+        } catch (UnsupportedOperationException | SecurityException | AccessDeniedException e) {
+          Assumptions.assumeTrue(false, "symbolic link creation not permitted: " + e);
+        }
       } else {
         Files.write(retiredPath, new byte[] {9});
       }
@@ -1605,16 +1608,6 @@ class ThreadSafetyIntegrationTest {
     return payload;
   }
 
-  private static void assertMatchesWindow(List<WALEntry> actual, List<WALEntry> expected) {
-    assertEquals(sequences(expected), sequences(actual));
-    for (int i = 0; i < expected.size(); i++) {
-      assertArrayEquals(expected.get(i).getDataAsBytes(), actual.get(i).getDataAsBytes());
-      assertEquals(
-          Instant.ofEpochMilli(expected.get(i).getTimestamp().toEpochMilli()),
-          actual.get(i).getTimestamp());
-    }
-  }
-
   private static void assertMatchesOracleWindow(
       List<WALEntry> actual,
       List<WALEntry> expected,
@@ -1678,6 +1671,69 @@ class ThreadSafetyIntegrationTest {
       }
     }
     throw new IllegalStateException("No non-empty read window can be derived from rotations");
+  }
+
+  @Test
+  void concurrentReadRangeOverlapProbesExecuteInParallel() throws Exception {
+    // given: 9 segments so binary search probes wal-4.log first for [16, 16]
+    Path directory = tempDir.resolve("concurrent-overlap-probes");
+    CountDownLatch bothProbing = new CountDownLatch(2);
+    AtomicBoolean overlapObserved = new AtomicBoolean();
+    FileBasedWAL localWal =
+        new FileBasedWAL(directory, 8192, (byte) 4) {
+          @Override
+          RandomAccessFile openOverlapProbeFile(Path path) throws IOException {
+            if ("wal-4.log".equals(path.getFileName().toString()) && bothProbing.getCount() > 0) {
+              bothProbing.countDown();
+              try {
+                if (bothProbing.await(5, TimeUnit.SECONDS)) {
+                  overlapObserved.set(true);
+                }
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted waiting for concurrent overlap probe", e);
+              }
+            }
+            return super.openOverlapProbeFile(path);
+          }
+        };
+
+    ExecutorService executor = newDaemonExecutor(2);
+    try {
+      for (int i = 0; i < 16; i++) {
+        localWal.createAndAppend(ByteBuffer.wrap(new byte[4026]));
+      }
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[] {42}));
+      localWal.sync();
+
+      // when: two readers subscribe concurrently
+      Future<List<WALEntry>> first =
+          executor.submit(
+              () ->
+                  Flux.from(localWal.readRange(16L, 16L))
+                      .collectList()
+                      .block(Duration.ofSeconds(5)));
+      Future<List<WALEntry>> second =
+          executor.submit(
+              () ->
+                  Flux.from(localWal.readRange(16L, 16L))
+                      .collectList()
+                      .block(Duration.ofSeconds(5)));
+
+      List<WALEntry> firstEntries = first.get(10, TimeUnit.SECONDS);
+      List<WALEntry> secondEntries = second.get(10, TimeUnit.SECONDS);
+
+      // then: both overlap probes ran simultaneously under readLock and returned exact results
+      assertTrue(
+          overlapObserved.get(),
+          "Expected two readRange() calls to overlap inside findOverlappingFiles()");
+      assertEquals(List.of(16L), sequences(firstEntries));
+      assertEquals(List.of(16L), sequences(secondEntries));
+    } finally {
+      executor.shutdownNow();
+      executor.awaitTermination(5, TimeUnit.SECONDS);
+      localWal.close();
+    }
   }
 
   private static List<Long> sequences(List<WALEntry> entries) {
