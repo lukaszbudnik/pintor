@@ -2,8 +2,16 @@ package com.github.lukaszbudnik.wal;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -11,12 +19,24 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
+import org.reactivestreams.Publisher;
 import reactor.core.Exceptions;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Hooks;
 import reactor.test.StepVerifier;
 
 class FileBasedWALTest {
@@ -380,6 +400,376 @@ class FileBasedWALTest {
   }
 
   @Test
+  void cumulativeSizeSurvivesTruncationAppendAndReopenWithNonemptyActiveFile() throws Exception {
+    // given
+    wal.close();
+    wal = new FileBasedWAL(tempDir, 3 * 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 7);
+    for (int i = 0; i < 3; i++) {
+      wal.createAndAppend(ByteBuffer.wrap(pagePayload));
+    }
+    wal.createAndAppend(ByteBuffer.wrap("active-3".getBytes()));
+    wal.sync();
+
+    // when: a cutoff of zero removes no segment, then a later cutoff removes the first segment
+    wal.truncate(0);
+    List<WALEntry> afterNoOp = Flux.from(wal.readFrom(0)).collectList().block();
+    wal.truncate(Long.MAX_VALUE);
+    List<WALEntry> afterRemoval = Flux.from(wal.readFrom(0)).collectList().block();
+
+    // then
+    assertEquals(List.of(0L, 1L, 2L, 3L), sequences(afterNoOp));
+    assertEquals(List.of(3L), sequences(afterRemoval));
+    assertEquals(4L, wal.size());
+    assertFalse(wal.isEmpty());
+
+    // when: append after truncation and reopen while the active segment is nonempty
+    wal.createAndAppend(ByteBuffer.wrap("active-4".getBytes()));
+    wal.sync();
+    wal.close();
+    wal = new FileBasedWAL(tempDir, 3 * 4096, (byte) 4);
+
+    // then
+    assertEquals(4L, wal.getCurrentSequenceNumber());
+    assertEquals(5L, wal.getNextSequenceNumber());
+    assertEquals(5L, wal.size());
+    assertFalse(wal.isEmpty());
+    assertEquals(List.of(3L, 4L), sequences(Flux.from(wal.readFrom(0)).collectList().block()));
+  }
+
+  @Test
+  void cancelledReadReleasesSegmentPinsBeforeTruncate() throws Exception {
+    // given
+    wal.close();
+    wal = new FileBasedWAL(tempDir, 3 * 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 31);
+    for (int i = 0; i < 3; i++) {
+      wal.createAndAppend(ByteBuffer.wrap(pagePayload));
+    }
+    wal.createAndAppend(ByteBuffer.wrap("active-tail".getBytes()));
+    wal.sync();
+    assertTrue(Files.exists(tempDir.resolve("wal-0.log")));
+
+    // when: cancel after an entry from the closed segment, then truncate within a time bound.
+    StepVerifier.create(wal.readFrom(0L))
+        .expectNextCount(1)
+        .thenCancel()
+        .verify(Duration.ofSeconds(5));
+    wal.truncate(Long.MAX_VALUE);
+
+    // then: cancellation released the pin, so truncation deletes the canonical file directly.
+    assertFalse(Files.exists(tempDir.resolve("wal-0.log")));
+    assertFalse(Files.exists(tempDir.resolve(".pintor-read-retired")));
+  }
+
+  @Test
+  void readErrorReleasesSegmentPinsBeforeTruncate() throws Exception {
+    // given
+    wal.close();
+    wal = new FileBasedWAL(tempDir, 3 * 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 37);
+    for (int i = 0; i < 3; i++) {
+      wal.createAndAppend(ByteBuffer.wrap(pagePayload));
+    }
+    wal.createAndAppend(ByteBuffer.wrap("active-tail".getBytes()));
+    wal.sync();
+    Path closedSegment = tempDir.resolve("wal-0.log");
+    byte[] corruptedSegment = Files.readAllBytes(closedSegment);
+    corruptedSegment[WALPageHeader.HEADER_SIZE + FileBasedWAL.ENTRY_HEADER_SIZE] ^= 0x01;
+    Files.write(closedSegment, corruptedSegment);
+
+    // when: read reports the CRC error within a time bound, then truncate retries cleanup.
+    StepVerifier.create(wal.readFrom(0L))
+        .expectErrorSatisfies(
+            error -> {
+              assertInstanceOf(WALException.class, error);
+              assertTrue(error.getCause().getMessage().contains("CRC32"));
+            })
+        .verify(Duration.ofSeconds(5));
+    wal.truncate(Long.MAX_VALUE);
+
+    // then: the failed subscription released its registration and the retired namespace is empty.
+    assertFalse(Files.exists(closedSegment));
+    assertFalse(Files.exists(tempDir.resolve(".pintor-read-retired")));
+  }
+
+  @Test
+  void reopenDeletesOnlyRecognizedRetiredFilesAndPreservesUnknownChildren() throws Exception {
+    // given: a crash after the canonical segment was moved into the private namespace.
+    wal.close();
+    Path directory = tempDir.resolve("startup-retirement");
+    Path rollbackCopy = tempDir.resolve("startup-retirement-rollback");
+    Files.createDirectories(rollbackCopy);
+    FileBasedWAL seed = new FileBasedWAL(directory, 3 * 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 41);
+    for (int i = 0; i < 3; i++) {
+      seed.createAndAppend(ByteBuffer.wrap(pagePayload));
+    }
+    seed.createAndAppend(ByteBuffer.wrap("active-tail".getBytes()));
+    seed.sync();
+    seed.close();
+
+    Path canonicalSegment = directory.resolve("wal-0.log");
+    byte[] rollbackBytes = Files.readAllBytes(canonicalSegment);
+    Path rollbackSegment = rollbackCopy.resolve("wal-0.log");
+    Files.copy(canonicalSegment, rollbackSegment);
+    Path retiredDirectory = directory.resolve(".pintor-read-retired");
+    Files.createDirectories(retiredDirectory);
+    Path movedRetiredFile = retiredDirectory.resolve(retiredFileName(0));
+    Files.move(canonicalSegment, movedRetiredFile);
+
+    Path otherRetiredFile = retiredDirectory.resolve(retiredFileName(99));
+    Files.write(otherRetiredFile, new byte[] {9, 8, 7});
+    Path malformedRetiredFile = retiredDirectory.resolve("read-not-a-uuid-100.retired");
+    Files.write(malformedRetiredFile, new byte[] {6, 5, 4});
+    Path leadingZeroRetiredFile =
+        retiredDirectory.resolve("read-" + UUID.randomUUID() + "-0101.retired");
+    Files.write(leadingZeroRetiredFile, new byte[] {3, 2, 1});
+    Path unrelatedFile = retiredDirectory.resolve("notes.txt");
+    Files.write(unrelatedFile, new byte[] {1, 2, 3});
+    Path recognizedDirectory = retiredDirectory.resolve(retiredFileName(100));
+    Files.createDirectory(recognizedDirectory);
+    Path directoryChild = recognizedDirectory.resolve("preserve-me");
+    Files.write(directoryChild, new byte[] {4, 5, 6});
+    Path symlinkTarget = tempDir.resolve("outside-retired-target");
+    Files.write(symlinkTarget, new byte[] {7, 7, 7});
+    Path recognizedSymlink = retiredDirectory.resolve(retiredFileName(101));
+    boolean symlinkSupported = false;
+    try {
+      Files.createSymbolicLink(recognizedSymlink, symlinkTarget);
+      symlinkSupported = true;
+    } catch (UnsupportedOperationException | java.io.IOException | SecurityException ignored) {
+      // Some test filesystems do not support symbolic links.
+    }
+
+    // when: reopen twice; startup cleanup is idempotent and only removes owned regular files.
+    for (int reopen = 0; reopen < 2; reopen++) {
+      try (FileBasedWAL reopened = new FileBasedWAL(directory, 3 * 4096, (byte) 4)) {
+        assertEquals(3L, reopened.getCurrentSequenceNumber());
+        List<WALEntry> entries =
+            Flux.from(reopened.readFrom(0L)).collectList().block(Duration.ofSeconds(5));
+        assertEquals(List.of(3L), sequences(entries));
+        assertEquals("active-tail", new String(entries.get(0).getDataAsBytes()));
+        assertFalse(Files.exists(movedRetiredFile));
+        assertFalse(Files.exists(otherRetiredFile));
+        assertTrue(Files.exists(malformedRetiredFile));
+        assertTrue(Files.exists(leadingZeroRetiredFile));
+        assertTrue(Files.exists(unrelatedFile));
+        assertTrue(Files.isDirectory(recognizedDirectory));
+        assertArrayEquals(new byte[] {4, 5, 6}, Files.readAllBytes(directoryChild));
+        if (symlinkSupported) {
+          assertTrue(Files.isSymbolicLink(recognizedSymlink));
+          assertTrue(Files.exists(recognizedSymlink, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+          assertArrayEquals(new byte[] {7, 7, 7}, Files.readAllBytes(symlinkTarget));
+        }
+      }
+    }
+
+    // then: the independent rollback copy still has the untouched canonical bytes.
+    assertArrayEquals(rollbackBytes, Files.readAllBytes(rollbackSegment));
+  }
+
+  @Test
+  void reopenRemovesRetiredDirectoryWhenRecognizedFilesWereItsOnlyContents() throws Exception {
+    // given
+    wal.close();
+    Path directory = tempDir.resolve("empty-retirement");
+    FileBasedWAL seed = new FileBasedWAL(directory, 3 * 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 43);
+    for (int i = 0; i < 3; i++) {
+      seed.createAndAppend(ByteBuffer.wrap(pagePayload));
+    }
+    seed.createAndAppend(ByteBuffer.wrap("active-tail".getBytes()));
+    seed.sync();
+    seed.close();
+    Path canonicalSegment = directory.resolve("wal-0.log");
+    Path retiredDirectory = directory.resolve(".pintor-read-retired");
+    Files.createDirectories(retiredDirectory);
+    Path retiredFile = retiredDirectory.resolve(retiredFileName(0));
+    Files.move(canonicalSegment, retiredFile);
+
+    // when
+    try (FileBasedWAL reopened = new FileBasedWAL(directory, 3 * 4096, (byte) 4)) {
+      // then
+      assertFalse(Files.exists(retiredFile));
+      assertFalse(Files.exists(retiredDirectory));
+      assertEquals(List.of(3L), sequences(Flux.from(reopened.readFrom(0L)).collectList().block()));
+    }
+  }
+
+  @Test
+  void startupSkipsRetiredDirectorySymlink() throws Exception {
+    // given
+    wal.close();
+    Path directory = tempDir.resolve("retired-directory-symlink");
+    Files.createDirectories(directory);
+    Path symlinkTarget = tempDir.resolve("retired-symlink-target");
+    Files.createDirectories(symlinkTarget);
+    Path targetRetiredFile = symlinkTarget.resolve(retiredFileName(0));
+    Files.write(targetRetiredFile, new byte[] {7});
+    Path retiredLink = directory.resolve(".pintor-read-retired");
+    try {
+      Files.createSymbolicLink(retiredLink, symlinkTarget);
+    } catch (UnsupportedOperationException | SecurityException | AccessDeniedException e) {
+      Assumptions.assumeTrue(false, "symbolic link creation not permitted: " + e);
+    }
+
+    // when: startup runs against a retired directory that is a symlink
+    try (FileBasedWAL reopened = new FileBasedWAL(directory, 3 * 4096, (byte) 4)) {
+      // then: the link and the target bytes are preserved before any read or close
+      assertNotNull(reopened);
+      assertTrue(Files.isSymbolicLink(retiredLink));
+      assertArrayEquals(new byte[] {7}, Files.readAllBytes(targetRetiredFile));
+
+      // when: a completed read runs retirement cleanup
+      reopened.createAndAppend(ByteBuffer.wrap("tail".getBytes()));
+      reopened.sync();
+      List<WALEntry> entries =
+          Flux.from(reopened.readFrom(0L)).collectList().block(Duration.ofSeconds(5));
+
+      // then: the symlink and target bytes survive readFrom() and truncate() still rejects it
+      assertEquals(1, entries.size());
+      assertTrue(Files.isSymbolicLink(retiredLink));
+      assertArrayEquals(new byte[] {7}, Files.readAllBytes(targetRetiredFile));
+      WALException truncateFailure =
+          assertThrows(WALException.class, () -> reopened.truncate(Long.MAX_VALUE));
+      assertInstanceOf(IOException.class, truncateFailure.getCause());
+      assertTrue(truncateFailure.getCause().getMessage().contains(retiredLink.toString()));
+    }
+
+    // then: close() also preserves the symlink and its target bytes
+    assertTrue(Files.isSymbolicLink(retiredLink));
+    assertArrayEquals(new byte[] {7}, Files.readAllBytes(targetRetiredFile));
+  }
+
+  @Test
+  void regularFileAtRetiredPathSurvivesStartupReadAndClose() throws Exception {
+    // given: a regular file occupies the reserved .pintor-read-retired path
+    wal.close();
+    Path directory = tempDir.resolve("retired-path-regular-file");
+    Files.createDirectories(directory);
+    Path retiredFile = directory.resolve(".pintor-read-retired");
+    byte[] expectedBytes = new byte[] {42, 43};
+    Files.write(retiredFile, expectedBytes);
+
+    // when: startup, readFrom(), truncate(), and close() run
+    try (FileBasedWAL reopened = new FileBasedWAL(directory, 3 * 4096, (byte) 4)) {
+      assertTrue(Files.isRegularFile(retiredFile, LinkOption.NOFOLLOW_LINKS));
+      assertArrayEquals(expectedBytes, Files.readAllBytes(retiredFile));
+
+      reopened.createAndAppend(ByteBuffer.wrap("tail".getBytes()));
+      reopened.sync();
+      List<WALEntry> entries =
+          Flux.from(reopened.readFrom(0L)).collectList().block(Duration.ofSeconds(5));
+      assertEquals(1, entries.size());
+      assertTrue(Files.isRegularFile(retiredFile, LinkOption.NOFOLLOW_LINKS));
+      assertArrayEquals(expectedBytes, Files.readAllBytes(retiredFile));
+
+      WALException truncateFailure =
+          assertThrows(WALException.class, () -> reopened.truncate(Long.MAX_VALUE));
+      assertInstanceOf(IOException.class, truncateFailure.getCause());
+      assertTrue(truncateFailure.getCause().getMessage().contains(retiredFile.toString()));
+    }
+
+    // then: the regular file and its bytes survive close() untouched
+    assertTrue(Files.isRegularFile(retiredFile, LinkOption.NOFOLLOW_LINKS));
+    assertArrayEquals(expectedBytes, Files.readAllBytes(retiredFile));
+  }
+
+  @Test
+  void nonemptyRetiredDirectoryRetriesAfterChildRemoval() throws Exception {
+    // given: a retired directory with an unknown child exists before the WAL is opened
+    Path directory = tempDir.resolve("nonempty-retired-directory");
+    try (FileBasedWAL seed = new FileBasedWAL(directory, 3 * 4096, (byte) 4)) {
+      seed.createAndAppend(ByteBuffer.wrap("active".getBytes()));
+      seed.sync();
+    }
+    Path retiredDirectory = directory.resolve(".pintor-read-retired");
+    Files.createDirectories(retiredDirectory);
+    Path child = retiredDirectory.resolve("keep-me");
+    Files.write(child, new byte[] {5, 6});
+
+    try (FileBasedWAL reopened = new FileBasedWAL(directory, 3 * 4096, (byte) 4)) {
+      // when: a completed read retries cleanup while the directory is still non-empty
+      List<WALEntry> first =
+          Flux.from(reopened.readFrom(0L)).collectList().block(Duration.ofSeconds(5));
+
+      // then: the unknown child and the directory survive
+      assertEquals(1, first.size());
+      assertArrayEquals(new byte[] {5, 6}, Files.readAllBytes(child));
+      assertTrue(Files.isDirectory(retiredDirectory, LinkOption.NOFOLLOW_LINKS));
+
+      // when: only the child is removed and another read completes
+      Files.delete(child);
+      List<WALEntry> second =
+          Flux.from(reopened.readFrom(0L)).collectList().block(Duration.ofSeconds(5));
+
+      // then: the pending retry removes the directory before close
+      assertEquals(1, second.size());
+      assertFalse(Files.exists(retiredDirectory, LinkOption.NOFOLLOW_LINKS));
+    }
+  }
+
+  private static String retiredFileName(int segmentIndex) {
+    return "read-" + UUID.randomUUID() + "-" + segmentIndex + ".retired";
+  }
+
+  @Test
+  void fullTruncatePreservesCumulativeSizeInCurrentInstanceWithEmptyActiveFile() throws Exception {
+    // given
+    wal.close();
+    wal = new FileBasedWAL(tempDir.resolve("empty-tail"), 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 9);
+    wal.createAndAppend(ByteBuffer.wrap(pagePayload));
+    assertEquals(0L, wal.getCurrentSequenceNumber());
+    assertEquals(1, Flux.from(wal.readFrom(0)).collectList().block().size());
+    wal.truncate(Long.MAX_VALUE);
+
+    // then: only the empty active segment remains, but this instance keeps its cumulative count.
+    assertTrue(Flux.from(wal.readFrom(0)).collectList().block().isEmpty());
+    assertEquals(1L, wal.size());
+    assertFalse(wal.isEmpty());
+    assertEquals(0L, wal.getCurrentSequenceNumber());
+    assertEquals(1L, wal.getNextSequenceNumber());
+  }
+
+  @Test
+  void knownLimitation_fullTruncateThenReopenReusesSequenceZero() throws Exception {
+    // given
+    wal.close();
+    Path emptyTailDirectory = tempDir.resolve("empty-tail-reopen");
+    wal = new FileBasedWAL(emptyTailDirectory, 4096, (byte) 4);
+    byte[] pagePayload = new byte[4026];
+    Arrays.fill(pagePayload, (byte) 9);
+    wal.createAndAppend(ByteBuffer.wrap(pagePayload));
+    wal.truncate(Long.MAX_VALUE);
+
+    // when: reopen with only the empty active segment remaining
+    wal.close();
+    wal = new FileBasedWAL(emptyTailDirectory, 4096, (byte) 4);
+
+    // The reopen reset is a known limitation described in README Known Limitations.
+    // Then: v1 has no persisted high-water mark, so this captures sequence reuse.
+    assertTrue(Flux.from(wal.readFrom(0)).collectList().block().isEmpty());
+    assertEquals(0L, wal.size());
+    assertTrue(wal.isEmpty());
+    assertEquals(-1L, wal.getCurrentSequenceNumber());
+    assertEquals(0L, wal.getNextSequenceNumber());
+    assertEquals(
+        0L, wal.createAndAppend(ByteBuffer.wrap("reused-zero".getBytes())).getSequenceNumber());
+  }
+
+  private static List<Long> sequences(List<WALEntry> entries) {
+    return entries.stream().map(WALEntry::getSequenceNumber).toList();
+  }
+
+  @Test
   void testSyncOperations() throws Exception {
     // Test sync with data
     WALEntry entry = wal.createAndAppend(ByteBuffer.wrap("INSERT|txn_1001|data".getBytes()));
@@ -432,6 +822,316 @@ class FileBasedWALTest {
     // Test double close - should not throw
     assertDoesNotThrow(() -> freshWal.close());
     assertDoesNotThrow(() -> freshWal.close()); // Second close
+  }
+
+  @Test
+  void operationsAfterCloseFailWithExactWalClosedError() throws Exception {
+    // given
+    Publisher<WALEntry> publisherObtainedBeforeClose = wal.readFrom(0L);
+    WALMetrics metrics = wal.getMetrics();
+    assertEquals(1L, metrics.getRangeQueries());
+    wal.close();
+
+    // when / then: write and lifecycle operations fail with the exact admission error.
+    assertClosed(() -> wal.createAndAppend(ByteBuffer.wrap("single".getBytes())));
+    assertClosed(() -> wal.createAndAppendBatch(List.of(ByteBuffer.wrap("batch".getBytes()))));
+    assertClosed(() -> wal.createAndAppendBatch(List.of()));
+    assertClosed(wal::sync);
+    assertClosed(() -> wal.truncate(Long.MAX_VALUE));
+
+    // All query overloads defer admission until subscription, including publishers created earlier.
+    assertClosedRead(publisherObtainedBeforeClose);
+    assertClosedRead(publisherObtainedBeforeClose);
+    assertClosedRead(wal.readFrom(0L));
+    assertClosedRead(wal.readRange(0L, 1L));
+    assertClosedRead(wal.readFrom(Instant.MIN));
+    assertClosedRead(wal.readRange(Instant.MIN, Instant.MAX));
+    assertClosedRead(wal.readRange(2L, 1L));
+
+    assertDoesNotThrow(wal::close);
+    assertEquals(-1L, wal.getCurrentSequenceNumber());
+    assertEquals(0L, wal.getNextSequenceNumber());
+    assertEquals(0L, wal.size());
+    assertTrue(wal.isEmpty());
+    assertSame(metrics, wal.getMetrics());
+    assertEquals(5L, metrics.getRangeQueries());
+  }
+
+  @Test
+  void concurrentAndRepeatedCloseFlushOnlyOnce() throws Exception {
+    // given
+    AtomicInteger syncCalls = new AtomicInteger();
+    FileBasedWAL closeWal =
+        new FileBasedWAL(tempDir.resolve("concurrent-close")) {
+          @Override
+          void syncCurrentFile() throws java.io.IOException {
+            syncCalls.incrementAndGet();
+            super.syncCurrentFile();
+          }
+        };
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    CountDownLatch start = new CountDownLatch(1);
+
+    try {
+      Future<?> firstClose =
+          executor.submit(
+              () -> {
+                start.await();
+                closeWal.close();
+                return null;
+              });
+      Future<?> secondClose =
+          executor.submit(
+              () -> {
+                start.await();
+                closeWal.close();
+                return null;
+              });
+
+      // when
+      start.countDown();
+      firstClose.get(5, TimeUnit.SECONDS);
+      secondClose.get(5, TimeUnit.SECONDS);
+
+      // then
+      assertEquals(1, syncCalls.get());
+      assertDoesNotThrow(closeWal::close);
+      assertEquals(1, syncCalls.get());
+    } finally {
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+      closeWal.close();
+    }
+  }
+
+  @Test
+  void failedCloseStillRejectsOperationsAsClosedAndRemainsIdempotent() throws Exception {
+    // given
+    AtomicInteger syncCalls = new AtomicInteger();
+    FileBasedWAL failingWal =
+        new FileBasedWAL(tempDir.resolve("failed-close")) {
+          @Override
+          void syncCurrentFile() throws java.io.IOException {
+            syncCalls.incrementAndGet();
+            throw new java.io.IOException("simulated close sync failure");
+          }
+        };
+
+    // when
+    WALException closeFailure = assertThrows(WALException.class, failingWal::close);
+
+    // then
+    assertEquals("Failed to sync WAL during close", closeFailure.getMessage());
+    assertInstanceOf(java.io.IOException.class, closeFailure.getCause());
+    assertEquals(1, syncCalls.get());
+    assertClosed(() -> failingWal.createAndAppend(ByteBuffer.wrap("after-failure".getBytes())));
+    assertClosed(() -> failingWal.createAndAppendBatch(List.of()));
+    assertClosed(failingWal::sync);
+    assertClosedRead(failingWal.readFrom(0L));
+    assertClosed(() -> failingWal.truncate(Long.MAX_VALUE));
+    assertDoesNotThrow(failingWal::close);
+    assertEquals(1, syncCalls.get());
+  }
+
+  @Test
+  void missingUnselectedSegmentFailsSnapshot() throws Exception {
+    // given: 16 full pages across eight 8 KiB segments, then one tail byte as sequence 16
+    Path localDirectory = tempDir.resolve("missing-unselected");
+    FileBasedWAL localWal = new FileBasedWAL(localDirectory, 8192, (byte) 4);
+    try {
+      for (int i = 0; i < 16; i++) {
+        localWal.createAndAppend(ByteBuffer.wrap(new byte[4026]));
+      }
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[] {1}));
+      localWal.sync();
+
+      // when: an unselected, non-current segment probed during binary search (mid=4) disappears
+      Path retained = localDirectory.resolve("wal-4.log");
+      Path aside = localDirectory.resolve("wal-4.log.aside");
+      Files.move(retained, aside);
+      try {
+        StepVerifier.create(localWal.readRange(16L, 16L))
+            .expectErrorSatisfies(
+                error -> {
+                  assertEquals(WALException.class, error.getClass());
+                  assertTrue(error.getMessage().contains("Failed to check file overlap"));
+                  assertTrue(error.getMessage().contains("wal-4.log"));
+                  assertTrue(
+                      error.getCause() instanceof FileNotFoundException
+                          || error.getCause() instanceof NoSuchFileException,
+                      () -> "Unexpected cause: " + error.getCause());
+                  assertTrue(error.getCause().getMessage().contains("wal-4.log"));
+                })
+            .verify(Duration.ofSeconds(5));
+      } finally {
+        Files.move(aside, retained);
+      }
+
+      // then: after restore and truncation, only the requested tail remains and nothing is retired
+      localWal.truncate(Long.MAX_VALUE);
+      List<WALEntry> entries =
+          Flux.from(localWal.readFrom(0L)).collectList().block(Duration.ofSeconds(5));
+      assertEquals(1, entries.size());
+      assertEquals(16L, entries.get(0).getSequenceNumber());
+      assertFalse(Files.exists(localDirectory.resolve(".pintor-read-retired")));
+    } finally {
+      localWal.close();
+    }
+  }
+
+  @Test
+  void badInteriorHeaderStopsPayloadReadsInOrder() throws Exception {
+    // given: three full pages in one segment; the interior page 1 header fails its CRC
+    Path localDirectory = tempDir.resolve("bad-interior-header");
+    FileBasedWAL localWal = new FileBasedWAL(localDirectory, 65536, (byte) 4);
+    try {
+      for (int i = 0; i < 3; i++) {
+        localWal.createAndAppend(ByteBuffer.wrap(new byte[4026]));
+      }
+      localWal.sync();
+      try (RandomAccessFile raf =
+          new RandomAccessFile(localDirectory.resolve("wal-0.log").toFile(), "rw")) {
+        raf.seek(4096 + 44);
+        int original = raf.read();
+        raf.seek(4096 + 44);
+        raf.write(original ^ 0xFF);
+      }
+      WALMetrics metrics = localWal.getMetrics();
+      long pagesReadBefore = metrics.getPagesRead();
+      long pagesScannedBefore = metrics.getPagesScanned();
+
+      // when / then: entry 0 is delivered, then the interior header failure is reported in order
+      StepVerifier.create(localWal.readFrom(0L))
+          .expectNextMatches(entry -> entry.getSequenceNumber() == 0L)
+          .expectErrorSatisfies(
+              error -> {
+                assertInstanceOf(WALException.class, error);
+                assertEquals(
+                    "Corrupted page at offset 4096: Header CRC mismatch", error.getMessage());
+                assertEquals("Header CRC mismatch", error.getCause().getMessage());
+              })
+          .verify(Duration.ofSeconds(5));
+
+      // then: no payload is read from the damaged page or from pages after it in the block
+      assertEquals(1L, metrics.getPagesRead() - pagesReadBefore);
+      assertEquals(1L, metrics.getPagesScanned() - pagesScannedBefore);
+    } finally {
+      localWal.close();
+    }
+  }
+
+  @Test
+  void closeRotationOpenFailureKeepsSyncCause() throws Exception {
+    // given
+    Path localDirectory = tempDir.resolve("rotation-open-sync-cause");
+    IOException injected = new IOException("injected rotation open failure");
+    FileBasedWAL localWal =
+        new FileBasedWAL(localDirectory, 4096, (byte) 4) {
+          @Override
+          void openCurrentFile(int targetFileIndex) throws IOException {
+            if (targetFileIndex == 1) {
+              throw injected;
+            }
+            super.openCurrentFile(targetFileIndex);
+          }
+        };
+    localWal.createAndAppend(ByteBuffer.wrap("x".getBytes()));
+    assertEquals(0L, Files.size(localDirectory.resolve("wal-0.log")));
+
+    // when
+    WALException failure = assertThrows(WALException.class, localWal::close);
+
+    // then: the sync failure is reported with the injected cause and no null-handle NPE
+    assertEquals("Failed to sync WAL during close", failure.getMessage());
+    assertSame(injected, failure.getCause());
+    assertClosed(localWal::sync);
+    assertDoesNotThrow(localWal::close);
+  }
+
+  @Test
+  void closeRotationOpenFailurePreservesReaderFailure() throws Exception {
+    // given
+    Path localDirectory = tempDir.resolve("rotation-open-reader-failure");
+    IOException injected = new IOException("injected rotation open failure");
+    FileBasedWAL localWal =
+        new FileBasedWAL(localDirectory, 4096, (byte) 4) {
+          @Override
+          void openCurrentFile(int targetFileIndex) throws IOException {
+            if (targetFileIndex == 2) {
+              throw injected;
+            }
+            super.openCurrentFile(targetFileIndex);
+          }
+        };
+    localWal.createAndAppend(ByteBuffer.wrap(new byte[4026]));
+
+    AtomicReference<WALException> closeFailure = new AtomicReference<>();
+    List<Long> sequences = new ArrayList<>();
+
+    // when: close happens inside the reader callback while the reader still pins segment 0
+    List<WALEntry> entries =
+        Flux.from(localWal.readFrom(0L))
+            .doOnNext(
+                entry -> {
+                  sequences.add(entry.getSequenceNumber());
+                  if (entry.getSequenceNumber() != 0L) {
+                    return;
+                  }
+                  try {
+                    localWal.truncate(Long.MAX_VALUE);
+                    replaceSoleRetiredFileWithBlockedDirectory(localDirectory);
+                    localWal.createAndAppend(ByteBuffer.wrap("tail".getBytes()));
+                    closeFailure.set(assertThrows(WALException.class, localWal::close));
+                  } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                  }
+                })
+            .collectList()
+            .block(Duration.ofSeconds(5));
+
+    // then: the reader completes with the one entry it had already copied
+    assertEquals(List.of(0L), sequences);
+    assertEquals(1, entries.size());
+
+    // then: the close failure keeps the reader cleanup cause and the injected sync cause
+    WALException failure = closeFailure.get();
+    assertEquals("Failed to release WAL readers during close", failure.getMessage());
+    assertInstanceOf(IOException.class, failure.getCause());
+    assertEquals(1, failure.getSuppressed().length);
+    Throwable suppressed = failure.getSuppressed()[0];
+    assertInstanceOf(WALException.class, suppressed);
+    assertEquals("Failed to sync WAL during close", suppressed.getMessage());
+    assertSame(injected, suppressed.getCause());
+    assertDoesNotThrow(localWal::close);
+  }
+
+  private static void replaceSoleRetiredFileWithBlockedDirectory(Path walDirectory)
+      throws IOException {
+    Path retiredDirectory = walDirectory.resolve(".pintor-read-retired");
+    List<Path> retiredFiles;
+    try (var files = Files.list(retiredDirectory)) {
+      retiredFiles = files.toList();
+    }
+    assertEquals(1, retiredFiles.size());
+    Path retiredFile = retiredFiles.get(0);
+    Files.delete(retiredFile);
+    Files.createDirectory(retiredFile);
+    Files.write(retiredFile.resolve("keep-cleanup-pending"), new byte[] {1});
+  }
+
+  private static void assertClosed(Executable operation) {
+    WALException failure = assertThrows(WALException.class, operation);
+    assertEquals("WAL is closed", failure.getMessage());
+  }
+
+  private static void assertClosedRead(Publisher<WALEntry> publisher) {
+    StepVerifier.create(publisher)
+        .expectErrorSatisfies(
+            error -> {
+              assertInstanceOf(WALException.class, error);
+              assertEquals("WAL is closed", error.getMessage());
+            })
+        .verify(Duration.ofSeconds(2));
   }
 
   @Test
@@ -855,5 +1555,197 @@ class FileBasedWALTest {
     assertEquals(97, readEntries.get(97).getSequenceNumber());
     assertEquals(98, readEntries.get(98).getSequenceNumber());
     assertEquals(99, readEntries.get(99).getSequenceNumber());
+  }
+
+  @Test
+  void multiSegmentCloseDuringReadEmitsSingleErrorWithoutDroppedErrors() throws Exception {
+    // given: wal-0.log has 18 full pages (>1 64KiB read block) and wal-1.log has 1 entry
+    Path directory = tempDir.resolve("multi-segment-close-during-read");
+    List<String> openedScanFiles = new ArrayList<>();
+    FileBasedWAL localWal =
+        new FileBasedWAL(directory, 18 * 4096, (byte) 4) {
+          @Override
+          RandomAccessFile openReadFile(Path path) throws IOException {
+            openedScanFiles.add(path.getFileName().toString());
+            return super.openReadFile(path);
+          }
+        };
+    List<Throwable> operatorErrors = new ArrayList<>();
+    List<Throwable> droppedErrors = new ArrayList<>();
+    Hooks.onOperatorError(
+        (error, data) -> {
+          operatorErrors.add(error);
+          return error;
+        });
+    Hooks.onErrorDropped(droppedErrors::add);
+    try {
+      for (int i = 0; i < 18; i++) {
+        localWal.createAndAppend(ByteBuffer.wrap(new byte[4026]));
+      }
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[] {99}));
+      localWal.sync();
+
+      // when: close() runs while consuming seq 0 from block 0 of wal-0.log with unbounded demand
+      List<Throwable> errors = new ArrayList<>();
+      CountDownLatch done = new CountDownLatch(1);
+      Flux.from(localWal.readFrom(0L))
+          .doOnNext(
+              entry -> {
+                if (entry.getSequenceNumber() == 0L) {
+                  assertDoesNotThrow(localWal::close);
+                }
+              })
+          .subscribe(
+              entry -> {},
+              error -> {
+                errors.add(error);
+                done.countDown();
+              },
+              done::countDown);
+
+      // then: one unwrapped WALException is emitted, wal-1.log is never opened, zero dropped hooks
+      assertTrue(done.await(5, TimeUnit.SECONDS));
+      assertEquals(1, errors.size());
+      assertEquals(WALException.class, errors.get(0).getClass());
+      assertEquals("WAL is closed", errors.get(0).getMessage());
+      assertTrue(operatorErrors.isEmpty(), () -> "Unexpected operator errors: " + operatorErrors);
+      assertTrue(droppedErrors.isEmpty(), () -> "Unexpected dropped errors: " + droppedErrors);
+      assertFalse(
+          openedScanFiles.contains("wal-1.log"),
+          () -> "Expected wal-1.log not to be entered, opened: " + openedScanFiles);
+      assertTrue(
+          localWal.getMetrics().getPagesScanned() <= 16L,
+          () ->
+              "Expected scan to stop in block 0, scanned="
+                  + localWal.getMetrics().getPagesScanned());
+    } finally {
+      Hooks.resetOnOperatorError();
+      Hooks.resetOnErrorDropped();
+      localWal.close();
+    }
+  }
+
+  @Test
+  void multiSegmentBoundedDemandCorruptionStopsAtFirstSegment() throws Exception {
+    // given: wal-0.log has 3 pages (valid page 0, corrupted interior page 1, valid page 2)
+    // followed by valid wal-1.log so binary search probes pages 0 and 2 cleanly
+    Path directory = tempDir.resolve("multi-segment-bounded-corruption");
+    List<String> openedScanFiles = new ArrayList<>();
+    FileBasedWAL localWal =
+        new FileBasedWAL(directory, 3 * 4096, (byte) 4) {
+          @Override
+          RandomAccessFile openReadFile(Path path) throws IOException {
+            openedScanFiles.add(path.getFileName().toString());
+            return super.openReadFile(path);
+          }
+        };
+    List<Throwable> operatorErrors = new ArrayList<>();
+    List<Throwable> droppedErrors = new ArrayList<>();
+    Hooks.onOperatorError(
+        (error, data) -> {
+          operatorErrors.add(error);
+          return error;
+        });
+    Hooks.onErrorDropped(droppedErrors::add);
+    try {
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[4026]));
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[4026]));
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[4026]));
+      localWal.createAndAppend(ByteBuffer.wrap(new byte[4026]));
+      localWal.sync();
+
+      // Corrupt page 1 header CRC in wal-0.log
+      try (RandomAccessFile raf =
+          new RandomAccessFile(directory.resolve("wal-0.log").toFile(), "rw")) {
+        raf.seek(4096 + 44);
+        int original = raf.read();
+        raf.seek(4096 + 44);
+        raf.write(original ^ 0xFF);
+      }
+
+      // when: subscribing with zero initial demand and requesting only the first entry
+      StepVerifier.create(localWal.readFrom(0L), 0)
+          .expectNextCount(0)
+          .thenRequest(1)
+          .expectNextMatches(entry -> entry.getSequenceNumber() == 0L)
+          .expectErrorSatisfies(
+              error -> {
+                assertEquals(WALException.class, error.getClass());
+                assertTrue(error.getMessage().contains("Corrupted page at offset 4096"));
+              })
+          .verify(Duration.ofSeconds(5));
+
+      // then: wal-1.log is never opened/read, zero dropped errors, and pins are released
+      assertTrue(operatorErrors.isEmpty(), () -> "Unexpected operator errors: " + operatorErrors);
+      assertTrue(droppedErrors.isEmpty(), () -> "Unexpected dropped errors: " + droppedErrors);
+      assertFalse(
+          openedScanFiles.contains("wal-1.log"),
+          () -> "Expected wal-1.log not to be entered, opened: " + openedScanFiles);
+      assertEquals(1L, localWal.getMetrics().getPagesRead());
+      assertEquals(1L, localWal.getMetrics().getPagesScanned());
+
+      localWal.truncate(Long.MAX_VALUE);
+      assertFalse(Files.exists(directory.resolve(".pintor-read-retired")));
+    } finally {
+      Hooks.resetOnOperatorError();
+      Hooks.resetOnErrorDropped();
+      localWal.close();
+    }
+  }
+
+  @Test
+  void multiSegmentIncompleteSpanningStopsAtFirstSegment() throws Exception {
+    // given: wal-0.log truncated to only a FIRST_PART page, followed by valid wal-1.log
+    Path directory = tempDir.resolve("multi-segment-incomplete-spanning");
+    int pageDataSize = 4096 - WALPageHeader.HEADER_SIZE;
+    try (FileBasedWAL seed = new FileBasedWAL(directory, 8192, (byte) 4)) {
+      seed.createAndAppend(ByteBuffer.wrap(new byte[pageDataSize + 100]));
+      seed.sync();
+      seed.createAndAppend(ByteBuffer.wrap(new byte[] {7}));
+      seed.sync();
+    }
+    try (RandomAccessFile raf =
+        new RandomAccessFile(directory.resolve("wal-0.log").toFile(), "rw")) {
+      raf.setLength(4096);
+    }
+
+    List<String> openedScanFiles = new ArrayList<>();
+    List<Throwable> operatorErrors = new ArrayList<>();
+    List<Throwable> droppedErrors = new ArrayList<>();
+    Hooks.onOperatorError(
+        (error, data) -> {
+          operatorErrors.add(error);
+          return error;
+        });
+    Hooks.onErrorDropped(droppedErrors::add);
+    try (FileBasedWAL reopened =
+        new FileBasedWAL(directory, 8192, (byte) 4) {
+          @Override
+          RandomAccessFile openReadFile(Path path) throws IOException {
+            openedScanFiles.add(path.getFileName().toString());
+            return super.openReadFile(path);
+          }
+        }) {
+      // when: subscribing with zero initial demand
+      StepVerifier.create(reopened.readFrom(0L), 0)
+          .expectErrorSatisfies(
+              error -> {
+                assertEquals(WALException.class, error.getClass());
+                assertTrue(error.getMessage().contains("incomplete spanning entry"));
+                assertTrue(error.getMessage().contains("wal-0.log"));
+              })
+          .verify(Duration.ofSeconds(5));
+
+      // then: wal-1.log is never entered and no dropped/operator errors occur
+      assertTrue(operatorErrors.isEmpty(), () -> "Unexpected operator errors: " + operatorErrors);
+      assertTrue(droppedErrors.isEmpty(), () -> "Unexpected dropped errors: " + droppedErrors);
+      assertFalse(
+          openedScanFiles.contains("wal-1.log"),
+          () -> "Expected wal-1.log not to be entered, opened: " + openedScanFiles);
+      assertEquals(1L, reopened.getMetrics().getPagesScanned());
+    } finally {
+      Hooks.resetOnOperatorError();
+      Hooks.resetOnErrorDropped();
+    }
   }
 }
