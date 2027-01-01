@@ -53,11 +53,11 @@ jacoco {
 }
 
 dependencies {
-    val reactorVersion = "3.9.0"
+    val reactorVersion = "3.9.1"
     val mockitoVersion = "5.25.0"
     val junitVersion = "6.1.3"
     val slf4jVersion = "2.0.20"
-    val logbackVersion = "1.6.8"
+    val logbackVersion = "1.6.10"
 
     implementation("org.slf4j:slf4j-api:$slf4jVersion")
     implementation("io.projectreactor:reactor-core:$reactorVersion")
